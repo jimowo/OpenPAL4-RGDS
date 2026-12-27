@@ -4,6 +4,19 @@
 
 **RG DS · BananaOS · R37 走跑分离版**　[最新安装包](https://github.com/jimowo/OpenPAL4-RGDS/releases/latest) · [编译、安装与操作](game/ports/linux/rgds/README.md) · [副屏开发](docs/RGDS-SECOND-SCREEN.md) · [性能优化复盘](docs/RGDS-OPTIMIZATION.md)
 
+### 虚拟鼠标模式（R3）
+
+按下右摇杆（R3），下屏会镜像上屏。用右摇杆把黄色准星移到目标上，**按 A 就是单击鼠标左键**。
+
+| 操作 | 按键或手势 |
+| --- | --- |
+| 移动指针 | 右摇杆，轻推慢移，推到底快速移动 |
+| 鼠标左键 | A，或单指轻点下屏 |
+| 鼠标右键 | B |
+| 拖动 | 按住 A 并移动右摇杆，松开 A 放下。也可用单指在下屏按住拖动 |
+| 滚轮向上 / 向下 | L1 / R1 |
+| 退出并返回下屏助手 | 再按一次 R3，松开按键并让右摇杆回中 |
+
 [![Android VK](https://github.com/betesla/OpenPAL4/actions/workflows/vk-android.yml/badge.svg?branch=main)](https://github.com/betesla/OpenPAL4/actions/workflows/vk-android.yml?query=branch%3Amain)
 [![Windows VK](https://github.com/betesla/OpenPAL4/actions/workflows/vk-windows.yml/badge.svg?branch=main)](https://github.com/betesla/OpenPAL4/actions/workflows/vk-windows.yml?query=branch%3Amain)
 [![Linux VK](https://github.com/betesla/OpenPAL4/actions/workflows/vk-linux.yml/badge.svg?branch=main)](https://github.com/betesla/OpenPAL4/actions/workflows/vk-linux.yml?query=branch%3Amain)
