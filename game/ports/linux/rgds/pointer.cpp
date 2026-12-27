@@ -88,7 +88,7 @@ void Pointer::readTouch(){
 void Pointer::poll(SDL_Window* w,Pad p){
     SDL_GetWindowSize(w,&width,&height);
 #ifdef PAL4_RGDS_POINTER_REPLAY
-    if(!std::getenv("PAL4_TEST_WALK")){
+    if(!std::getenv("PAL4_TEST_WALK") && !std::getenv("PAL4_TEST_FREEZE")){
 #include "pointer_replay.inc"
     }
 #endif

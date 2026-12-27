@@ -29,7 +29,8 @@ public:
     ~Pointer();
     Pointer(const Pointer&)=delete;
     Pointer& operator=(const Pointer&)=delete;
-    bool touching() const {return contact || fd<0;}
+    bool touching() const {return contact;}
+    bool mirror() const {return enabled;}
     bool active() const {return enabled || waitRelease;}
     void poll(SDL_Window*,Pad);
     bool pop(SDL_Event& e){

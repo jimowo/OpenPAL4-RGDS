@@ -657,11 +657,7 @@ int Run(const LaunchOptions& o,PlayerHost& host){
                     rgdsMap={};
                     auto& panel=pal4::rgds::lowerPanel;
                     panel.cancel();
-                    if(panel.pixels && !panel.showing){
-                        std::fprintf(stderr,"RGDS panel assistant loading\n");
-                        pal4::rgds::PanelArt::standby();
-                        panel.show(true);
-                    }
+                    panel.interactive=false;
                 }
 #endif
                 if(!loading){ui.SuspendDialogGraphics();
@@ -2385,8 +2381,12 @@ int Run(const LaunchOptions& o,PlayerHost& host){
                 taps.poll();
 #elif defined(PAL4_RGDS)
                 SDL_PumpEvents();
+                bool mirrorToggle=controller.Button(SDL_CONTROLLER_BUTTON_RIGHTSTICK,12);
+#ifdef PAL4_RGDS_POINTER_REPLAY
+#include "../../ports/linux/rgds/freeze_replay.inc"
+#endif
                 rgdsPointer.poll(window,{
-                    controller.Button(SDL_CONTROLLER_BUTTON_RIGHTSTICK,12),
+                    mirrorToggle,
                     controller.Button(SDL_CONTROLLER_BUTTON_A,0),
                     controller.Button(SDL_CONTROLLER_BUTTON_B,1),
                     controller.Button(SDL_CONTROLLER_BUTTON_LEFTSHOULDER,4),
@@ -3483,16 +3483,12 @@ int Run(const LaunchOptions& o,PlayerHost& host){
                         if(rmlSystemViews->Enabled(i+1))
                             lowerMask|=1u<<i;
                 }
-                const bool interactive=system_input || combat_input || trade_input || help_input ||
-                    statusModalInput || save_point_input || world_map_input || story_choice_input ||
-                    choice_input || ui.TutorialVisible() || jigsawModal.Visible() ||
-                    (h.dialog && h.dialog->View().visible) || (started && ChapterTextWindowView(h).visible);
-                const bool manualMirror=rgdsPointer.active() || rgdsPointer.touching();
-                const bool assistant=panelMode.assistant(started,showLowerMap,manualMirror,interactive);
+                const bool assistant=!rgdsPointer.mirror();
+                panelMode.observe(showLowerMap);
                 if(pal4::rgds::lowerPanel.pixels && assistant!=pal4::rgds::lowerPanel.showing)
-                    std::fprintf(stderr,"RGDS panel %s started=%d fieldFrames=%u manual=%d interactive=%d\n",
-                        assistant?"assistant":"mirror",started,panelMode.fieldFrames,manualMirror,interactive);
-                shortcutPage=rgdsMap.update(assistant,showLowerMap?h.minimap.get():nullptr,
+                    std::fprintf(stderr,"RGDS panel %s R3=%d\n",
+                        assistant?"assistant":"mirror",rgdsPointer.mirror());
+                shortcutPage=rgdsMap.update(assistant,showLowerMap,showLowerMap?h.minimap.get():nullptr,
                                             lowerMask,SDL_GetTicks());
 #ifdef PAL4_RGDS_POINTER_REPLAY
 #include "../../ports/linux/rgds/menu_replay.inc"

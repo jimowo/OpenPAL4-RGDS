@@ -11,6 +11,7 @@ struct Lower {
     int pressed=-1;
     uint8_t* spare{};
     bool (*publish)(void*){};
+    bool interactive{};
     void cancel(){pressed=-1;}
     void show(bool on) {
         if(on!=showing && select && select(owner,on)) showing=on;
@@ -30,6 +31,7 @@ struct Lower {
         }
         if(!showing || !down)return false;
         held=true;
+        if(!interactive){cancel();return true;}
         pressed=hit(x,y);
         if(x>=12 && x<444 && y>=12 && y<468)zoom=!zoom;
         return true;

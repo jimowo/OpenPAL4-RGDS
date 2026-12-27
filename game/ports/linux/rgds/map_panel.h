@@ -123,11 +123,19 @@ class MapPanel : private PanelArt {
         if(!key.zoom)box(308,436,2,14,gold);
     }
 public:
-    int update(bool field,const portable::SceneMinimap* map,unsigned mask,uint32_t now){
+    int update(bool assistant,bool field,const portable::SceneMinimap* map,unsigned mask,uint32_t now){
         auto& panel=lowerPanel;
         bool repaint=false;
         if(!panel.pixels)return -1;
-        if(!field){panel.cancel();animated=-1;panel.show(false);return -1;}
+        panel.interactive=assistant && field;
+        if(!panel.interactive){
+            panel.cancel();
+            if(animated>=0)button(animated,prior.mask,0);
+            animated=-1;
+            // Keep the last scanout intact across dialogue, menus and R3.
+            panel.show(assistant);
+            return -1;
+        }
         const auto pos=map?map->Player():portable::MinimapPlayer{};
         left=std::min(left,pos.grid_x);right=std::max(right,pos.grid_x);
         top=std::min(top,pos.grid_y);bottom=std::max(bottom,pos.grid_y);

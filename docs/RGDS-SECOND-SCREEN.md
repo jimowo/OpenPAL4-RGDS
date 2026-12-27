@@ -216,3 +216,8 @@ R37 地图修订版在绑定 DSI-1 前调用 [PanelArt::standby](../game/ports/l
 ## R37 手柄控制下屏地图
 
 自由探索先按住 L2，点左选全图，点右选近景。按下沿写入 lowerPanel.zoom，复用触摸的地图缓存和刷新判断，避免长按反复重绘。上下调整主屏镜头。诊断回放确认 zoom 从 0 到 1 再到 0，七键 MENU7 PASS，第五项按当前剧情锁定。诊断构建启用 PAL4_RGDS_POINTER_REPLAY，使用隔离档、--hidden、PAL4_RGDS_QA=1 和 PAL4_TEST_WALK=1 复测走跑。
+
+## R37 只用 R3 切换镜像
+
+默认双屏配置下用 Pointer::mirror() 读取 R3 开关。active() 包含退出后的松键保护，不能用它决定显示。触摸设备断开也不再视为持续触摸。对话等非探索阶段 MapPanel 取消输入，冻结最后的助手帧，不传空地图触发重绘。R3 镜像期间加载场景仍维持镜像。关闭地图功能或驱动无法分配助手缓冲时仍走原有降级路径。
+诊断构建使用 PAL4_RGDS_QA=1、PAL4_TEST_FREEZE=1 和 --hidden，青鸾峰隔离档 99。用独立 DialogServices 显示和关闭八轮测试对白，间隔四帧，288 帧可见，错误 0。模拟 R3 往返一次，下屏 DRM 记录在测试中为 78 → 77 → 78。七键回归 MENU7 PASS。未覆盖全部剧情。
