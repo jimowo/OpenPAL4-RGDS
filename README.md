@@ -1,3 +1,5 @@
+![仙剑奇侠传四 RG DS 双屏实机画面，主屏青鸾峰探索，副屏地图与七键助手](https://github.com/jimowo/OpenPAL4-RGDS/releases/download/rgds-r37-walk/RGDS-dual.png)
+
 # OpenPAL4 · 仙剑奇侠传四程序重建
 
 **RG DS · BananaOS · R37 走跑分离版**　[最新安装包](https://github.com/jimowo/OpenPAL4-RGDS/releases/latest) · [编译、安装与操作](game/ports/linux/rgds/README.md) · [副屏开发](docs/RGDS-SECOND-SCREEN.md) · [性能优化复盘](docs/RGDS-OPTIMIZATION.md)
