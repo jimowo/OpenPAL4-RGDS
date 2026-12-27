@@ -10,9 +10,10 @@
 
 ## 文件和操作
 
-- 将 stage 下的 OpenPAL4.sh 和 openpal4 目录放到同一张卡的 roms/ports 下。
+- 从 [最新 Release](https://github.com/jimowo/OpenPAL4-RGDS/releases/latest) 下载安装包，解压到 `roms/ports/`，确保 `仙剑奇侠传4.sh` 与 `openpal4/` 并列。首次安装需按 Release 说明另装高清界面包并复制正版游戏数据。
 - 把本人正版安装的 gamedata 目录放入 openpal4，保留内部目录层级。将上游高清界面包解压到 openpal4/ui，确认能看到 ui/manifest.json、ui/layouts 和 ui/fonts。
-- 方向键选菜单，A 确定，B 返回，左摇杆移动，右摇杆控制视角。自由探索时 Start 打开系统页面。内置手柄按机身键帽映射。
+- 自由探索时方向键八向走路，左摇杆越过死区后跑步，右摇杆控制视角。Start 打开系统页面，菜单中方向键选择，A 确定，B 返回。
+- 探索时先按住 L2，再点方向键。上拉近镜头，下拉远镜头，左切下屏全图，右切下屏近景。松开方向键后可继续走路。内置手柄按机身键帽映射。
 - 按下右摇杆（R3）切换鼠标模式。黄色准星出现后用右摇杆移动，轻推慢移，推到底快速移动。A 左键，B 右键，按住 A 移动可拖动。L1 向上滚动，R1 向下滚动。再按一次 R3 并松开按键，让摇杆回中，恢复常规操作。
 - 镜像模式可以直接点下屏。单指按下、移动、抬起分别对应鼠标左键按下、拖动和释放。未实现多点手势。各界面实际支持的点击和滚动操作取决于原有鼠标逻辑。可在启动前设置 PAL4_RGDS_BOTTOM=0 关闭下屏镜像和触摸。
 - 正式存档位于 openpal4/user/pal4/save，日志位于 openpal4/logs。更新前保留 user 目录。测试用的 qa 目录与正式存档分开。
@@ -48,6 +49,6 @@ python OpenPAL4/game/ports/linux/rgds/manifest.py "D:\SteamLibrary\steamapps\com
 
 默认开启性能档，探索目标为 60 FPS，读档、进洞及转场可能有停顿，帧率上限仍可在游戏设置中选择。保留 640×480 双屏显示，缩短密集场景中部分带透明纹理物件的显示距离，并对静态镂空材质采用单次绘制。远处枝叶可能随靠近才出现，半透明边缘会变硬。已有游戏内远景选项优先。
 
-在 OpenPAL4.sh 的性能档判断行前加入 export PAL4_RGDS_PERFORMANCE=0 可关闭这两项画质取舍。若曾在游戏设置中保存简化远景，也需在游戏内关闭。可单独设 PAL4_RGDS_CUTOUT=0 恢复两次绘制，或将 PAL4_RGDS_FOLIAGE 从 32 调高到 100 延长显示距离。
+在 仙剑奇侠传4.sh 的性能档判断行前加入 export PAL4_RGDS_PERFORMANCE=0 可关闭这两项画质取舍。若曾在游戏设置中保存简化远景，也需在游戏内关闭。可单独设 PAL4_RGDS_CUTOUT=0 恢复两次绘制，或将 PAL4_RGDS_FOLIAGE 从 32 调高到 100 延长显示距离。
 
 异步显示默认开启，游戏逻辑运行期间等待 GPU 并读回上一帧。设 PAL4_RGDS_ASYNC=0 可切回同步显示。可用 PAL4_VULKAN_DFF_CULL_WORKER=1 恢复后台场景剔除。

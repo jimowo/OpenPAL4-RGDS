@@ -88,7 +88,9 @@ void Pointer::readTouch(){
 void Pointer::poll(SDL_Window* w,Pad p){
     SDL_GetWindowSize(w,&width,&height);
 #ifdef PAL4_RGDS_POINTER_REPLAY
+    if(!std::getenv("PAL4_TEST_WALK")){
 #include "pointer_replay.inc"
+    }
 #endif
     auto now=SDL_GetTicks();
     float dt=std::min(0.08f,(now-last)/1000.f);

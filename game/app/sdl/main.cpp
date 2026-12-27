@@ -3215,6 +3215,9 @@ int Run(const LaunchOptions& o,PlayerHost& host){
                 auto pad=controller.Sample();
 #ifdef PAL4_RGDS
                 if(rgdsPointer.active())pad={};
+#ifdef PAL4_RGDS_POINTER_REPLAY
+#include "../../ports/linux/rgds/walk_replay.inc"
+#endif
 #endif
 #ifdef _WIN32
                 if(testEquipmentPad && (pad.confirm.pressed || pad.cancel.pressed || pad.secondary.pressed ||
@@ -3458,6 +3461,21 @@ int Run(const LaunchOptions& o,PlayerHost& host){
                 const bool showLowerMap=freeSceneInput && !trade_input && !statusModalInput &&
                     !jigsawModal.Visible() && h.scene_ui.hud_visible &&
                     !ChapterTextWindowView(h).visible && !rgdsPointer.active() && !rgdsPointer.touching();
+                // Own the chord through D-pad release, including an early L2 release.
+                static bool chord=false;
+                const bool dpad=pad_up || pad_down || pad_left || pad_right;
+                const bool modifier=showLowerMap && pad.previous_category.held;
+                chord=dpad && (chord || modifier);
+                int zoomStep=0;
+                if(modifier){
+                    if(pad_up!=pad_down && !pad_left && !pad_right){
+                        if(pad_up && !previous_up)zoomStep=-1;
+                        if(pad_down && !previous_down)zoomStep=1;
+                    }
+                    if(pad_left!=pad_right && !pad_up && !pad_down &&
+                       ((pad_left && !previous_left) || (pad_right && !previous_right)))
+                        pal4::rgds::lowerPanel.zoom=pad_right;
+                }
                 unsigned lowerMask=0;
                 if(showLowerMap && retainedSceneFrame && rmlSystem && rmlSystemViews &&
                    h.game_services && h.game_services->open_system_ui){
@@ -3506,10 +3524,12 @@ int Run(const LaunchOptions& o,PlayerHost& host){
                        h.game_services && h.game_services->open_system_ui){
                         int page=shortcutPage;
                         if(start && !previous_start)page=6;
+#ifndef PAL4_RGDS
                         else if(pad_up && !previous_up)page=0;
                         else if(pad_down && !previous_down)page=3;
                         else if(pad_left && !previous_left)page=1;
                         else if(pad_right && !previous_right)page=2;
+#endif
                         if(page>=0 && rmlSystemViews && rmlSystemViews->Enabled(unsigned(page)+1u))
                             h.game_services->open_system_ui(page);
                     }
@@ -3540,6 +3560,18 @@ int Run(const LaunchOptions& o,PlayerHost& host){
                 float ix=pad.x,iy=pad.y;
                 if(left||right)ix=float(right)-float(left);
                 if(up||down)iy=float(up)-float(down);
+#ifdef PAL4_RGDS
+                if(showLowerMap && dpad){
+                    // Keep diagonals in PlanModernGamepad's walking band.
+                    ix=chord?0.f:float(pad_right)-float(pad_left);
+                    iy=chord?0.f:float(pad_up)-float(pad_down);
+                    const float scale=(ix && iy)?.42426407f:.6f;
+                    ix*=scale;iy*=scale;
+                }else if(showLowerMap && !(left||right||up||down)){
+                    const float length=std::hypot(ix,iy);
+                    if(length>7849.f/32767.f){ix/=length;iy/=length;}
+                }
+#endif
                 bool interaction=a||keys[SDL_SCANCODE_RETURN]||keys[SDL_SCANCODE_SPACE];
 #if defined(__ANDROID__) || defined(PAL4_IOS)
                 if(touchField && touchControls.Visual().stickActive){
@@ -3986,6 +4018,9 @@ int Run(const LaunchOptions& o,PlayerHost& host){
                 const int desiredCursor=!o.hidden && keyboardMouse && !cameraMouseHeld?SDL_ENABLE:SDL_DISABLE;
                 if(desiredCursor!=cursorVisibility && SDL_ShowCursor(desiredCursor)>=0)
                     cursorVisibility=desiredCursor;
+#endif
+#ifdef PAL4_RGDS
+                if(zoomStep)h.camera_distance_steps=zoomStep;
 #endif
                 h.movement_input_gate.Apply(ix,iy,h.input_x,h.input_y);if(!statusModalInput && !statusVisible())SetChapterInteractionInput(h,interaction || (key_a && !system_input
                     && !choice_input && !story_choice_input && !world_map_input && !save_point_input
