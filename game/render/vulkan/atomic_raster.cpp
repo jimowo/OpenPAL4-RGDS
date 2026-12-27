@@ -12,7 +12,7 @@
 #ifdef PAL4_VULKAN_MATERIAL_STUDY
 #include "material_study.h"
 #endif
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
 #include "static_buffer_pages.h"
 #include "static_trim_schedule.h"
 #include "core/base/frame_profile.h"
@@ -26,6 +26,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <limits>
 #include <optional>
 #include <tuple>
@@ -36,6 +37,27 @@
 
 namespace pal4::vulkan {
 namespace {
+#ifdef PAL4_RGDS_STATIC_MESH
+// Atomic rasters on the render thread share compiled shader state for this device.
+struct AtomicCompilerCache {
+    VkDevice device;
+    VkPipelineCache handle{};
+    explicit AtomicCompilerCache(VkDevice d):device(d){
+        VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        if(vkCreatePipelineCache(device,&info,nullptr,&handle)!=VK_SUCCESS)handle=VK_NULL_HANDLE;
+    }
+    ~AtomicCompilerCache(){if(handle)vkDestroyPipelineCache(device,handle,nullptr);}
+    static std::shared_ptr<AtomicCompilerCache> Acquire(VkDevice device){
+        static thread_local std::weak_ptr<AtomicCompilerCache> current;
+        auto cache=current.lock();
+        if(!cache || cache->device!=device){
+            cache=std::make_shared<AtomicCompilerCache>(device);
+            current=cache;
+        }
+        return cache;
+    }
+};
+#endif
 constexpr std::size_t kAtomicPushConstantBytes=128;
 constexpr std::uint32_t skinCode[]{
 #include "atomic_skin_spirv.inc"
@@ -106,6 +128,7 @@ ScopedSceneRasterState::ScopedSceneRasterState(bool enabled)noexcept:previous_(a
         activeBspScope=nextBspScope;
     }else activeBspScope=0;
 }
+std::uint64_t ScopedSceneRasterState::Current() noexcept {return activeBspScope;}
 ScopedSceneRasterState::~ScopedSceneRasterState(){
     if(enabled_)FinishSceneCommands();
     if(previous_){
@@ -134,12 +157,15 @@ struct AtomicRaster::Impl {
     VkPipelineLayout layout{};
     VkShaderModule vertexModule{},fragmentModule{},skinModule{};
     PFN_vkCreateGraphicsPipelines createPipelines;
+#ifdef PAL4_RGDS_STATIC_MESH
+    std::shared_ptr<AtomicCompilerCache> compilerCache=AtomicCompilerCache::Acquire(host.device());
+#endif
     bool skinUnavailable{};
     std::vector<AtomicVertex> cpuSkin;
     void BuildPipelines(PipelineSet& p,VkRenderPass pass,VkSampleCountFlagBits samples,unsigned skinMask);
     bool PrepareSkin(const AtomicMesh& mesh);
     VkDescriptorSetLayout textureLayout{},paletteLayout{};
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
     VkDescriptorPool persistentDescriptorPool{};
     static constexpr std::uint32_t persistentLimit=4096;
     std::uint32_t persistentCount{};
@@ -150,21 +176,21 @@ struct AtomicRaster::Impl {
 #endif
     struct CachedState {std::uint64_t scope{};VkCommandBuffer command{};VkPipeline pipeline{};VkPipelineLayout layout{};VkRect2D viewport{},scissor{};VkDescriptorSet descriptors[2]{};std::array<std::byte,kAtomicPushConstantBytes> constants{};bool viewportSet{},scissorSet{},constantsSet{};};
     CachedState state;
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
     static constexpr VkDeviceSize staticBlockBytes=256,staticPageBytes=1024ull*1024ull;
     struct StaticPage {Buffer storage;StaticPageBlocks blocks;explicit StaticPage(std::size_t n):blocks(n){}};
     std::vector<std::unique_ptr<StaticPage>> staticPages;
     std::size_t staticPageLimit{};
 #endif
     struct StaticBuffers {std::weak_ptr<void> lease;Buffer vertices,indices;
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
         StaticPage* page{};std::size_t firstBlock{},blockCount{};
         std::uint64_t lastFrame{};
         bool prepared{};
 #endif
     };
     std::map<const void*,StaticBuffers> staticBuffers;
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
     std::size_t staticBufferEntryLimit{};
     static constexpr VkDeviceSize staticByteLimit=96ull*1024ull*1024ull;
     VkDeviceSize staticBytes{};std::uint64_t staticFrame{};bool staticPressure{};
@@ -212,11 +238,14 @@ struct AtomicRaster::Impl {
 #endif
     using TextureKey=std::tuple<std::uint64_t,std::uint64_t,std::uint32_t>;
     struct CachedTexture {
+#ifdef PAL4_RGDS_STATIC_MESH
+        bool prefetched{};
+#endif
         Texture texture;
         std::optional<SkinOpaqueTiles> opaqueTiles;
         std::weak_ptr<const RasterTextureStamp> stamp;
         std::uint64_t lastFrame{};
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
         VkDescriptorSet descriptor{};
 #endif
     };
@@ -258,7 +287,7 @@ struct AtomicRaster::Impl {
         :host(h),renderDevice(d),ui(u),particleInstances(particles),effect(e?std::optional(*e):std::nullopt),
          vertex(particles?std::vector<std::uint32_t>{}:Shader(v)),fragment(Shader(f)),createPipelines(create),
          frameResources(h.frameSlotCount()),activeFrame(&frameResources.at(h.frameSlot())) {
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
         VkPhysicalDeviceProperties properties{};vkGetPhysicalDeviceProperties(host.physicalDevice(),&properties);
         staticBufferEntryLimit=8192;
         staticPageLimit=std::min<std::size_t>(96,properties.limits.maxMemoryAllocationCount/16);
@@ -281,11 +310,11 @@ struct AtomicRaster::Impl {
             if(frame.descriptorPool)vkDestroyDescriptorPool(host.device(),frame.descriptorPool,nullptr);
             for(auto& buffer:frame.buffers)DestroyBuffer(buffer);
         }
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
         if(persistentDescriptorPool)vkDestroyDescriptorPool(host.device(),persistentDescriptorPool,nullptr);
 #endif
         for(auto& [key,value]:cachedTextures)DestroyTexture(value.texture);
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
         staticBuffers.clear();for(auto& page:staticPages)DestroyBuffer(page->storage);staticPages.clear();
 #else
         for(auto& entry:staticBuffers){DestroyBuffer(entry.second.vertices);DestroyBuffer(entry.second.indices);}staticBuffers.clear();
@@ -330,7 +359,7 @@ struct AtomicRaster::Impl {
         auto& slot=Recent(entry->first);
         if(slot==&*entry)slot=nullptr;
         cachedTextureBytes-=entry->second.texture.allocationBytes;
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
         if(entry->second.descriptor)spareSets[spareCount++]=entry->second.descriptor;
 #endif
         DestroyTexture(entry->second.texture);
@@ -351,7 +380,11 @@ struct AtomicRaster::Impl {
             const auto age=textureFrame-entry->second.lastFrame;
             const bool stale=identity && (!stamp || revision!=stamp->revision);
             // textureFrame increments *after* trim, unlike staticFrame.
-            if(age+1>=protectedSlots && (stale || age>(lowMemory?8u:120u))){EvictTexture(entry);++retired;}
+            unsigned lifetime=lowMemory?8u:120u;
+#ifdef PAL4_RGDS_STATIC_MESH
+            if(entry->second.prefetched)lifetime=900;
+#endif
+            if(age+1>=protectedSlots && (stale || age>lifetime)){EvictTexture(entry);++retired;}
             else ++entry;
         }
         if(cachedTextureBytes<=maxRetained)return;
@@ -424,8 +457,11 @@ struct AtomicRaster::Impl {
             if(cached)*cached=found;
             if(hasCutout)*hasCutout=found->texture.hasCutout;
             found->lastFrame=textureFrame;
+#ifdef PAL4_RGDS_STATIC_MESH
+            found->prefetched=false;
+#endif
             if(profiling)++metrics.textureCacheHits;
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
             if(found->descriptor){if(profiling)++metrics.descriptorCacheHits;return found->descriptor;}
 #endif
             return BindTexture(found->texture);
@@ -446,7 +482,7 @@ struct AtomicRaster::Impl {
         try {
             CreateTexture(source,*texture,cacheable);
             if(hasCutout)*hasCutout=texture->hasCutout;
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
             VkDescriptorSet set{};
             if(cacheable){auto& entry=cachedTextures.at(key);set=BindPersistentTexture(*texture);entry.descriptor=set;}
             if(!set)set=BindTexture(*texture);
@@ -533,7 +569,7 @@ struct AtomicRaster::Impl {
         const auto requiredOptimal=requiredSampled|VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
         const bool supportsLinearTiling=(support.linearTilingFeatures&requiredSampled)==requiredSampled;
         const bool supportsOptimalTiling=(support.optimalTilingFeatures&requiredOptimal)==requiredOptimal;
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
         // Effect layers also benefit from tiled sampling. Use the existing
         // fenced upload path instead of draining the graphics queue per image.
         const bool prefersOptimalTiling=cacheable && !ui;
@@ -594,7 +630,7 @@ struct AtomicRaster::Impl {
         sampler.addressModeV=ui?VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE:(source?addressing(source->getAddressV()):VK_SAMPLER_ADDRESS_MODE_REPEAT);
         sampler.addressModeW=VK_SAMPLER_ADDRESS_MODE_REPEAT;Check(vkCreateSampler(host.device(),&sampler,nullptr,&t.sampler),"create texture sampler");
     }
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
     VkDescriptorSet BindPersistentTexture(const Texture& t) {
         VkDescriptorSet set{};
         if(spareCount){
@@ -719,7 +755,7 @@ struct AtomicRaster::Impl {
     std::optional<Buffer> UploadStatic(const void* data,VkDeviceSize bytes,VkBufferUsageFlags usage,VkDeviceSize budget=std::numeric_limits<VkDeviceSize>::max()){
         Buffer candidate{};VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};info.size=bytes;info.usage=usage;info.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
         const auto create=vkCreateBuffer(host.device(),&info,nullptr,&candidate.buffer);
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
         if(create==VK_ERROR_OUT_OF_DEVICE_MEMORY || create==VK_ERROR_OUT_OF_HOST_MEMORY)return std::nullopt;
 #endif
         Check(create,"create static atomic buffer");
@@ -728,14 +764,14 @@ struct AtomicRaster::Impl {
             VkPhysicalDeviceMemoryProperties props{};vkGetPhysicalDeviceMemoryProperties(host.physicalDevice(),&props);const auto index=HostVisibleMemoryType(props,req.memoryTypeBits);
             VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};allocation.allocationSize=req.size;allocation.memoryTypeIndex=index;
             const auto result=vkAllocateMemory(host.device(),&allocation,nullptr,&candidate.memory);
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
             if(result==VK_ERROR_OUT_OF_DEVICE_MEMORY || result==VK_ERROR_OUT_OF_HOST_MEMORY){DestroyBuffer(candidate);return std::nullopt;}
 #endif
             Check(result,"allocate static atomic buffer");Check(vkBindBufferMemory(host.device(),candidate.buffer,candidate.memory,0),"bind static atomic buffer");Check(vkMapMemory(host.device(),candidate.memory,0,VK_WHOLE_SIZE,0,&candidate.mapped),"map static atomic buffer");
             candidate.capacity=bytes;candidate.allocationBytes=req.size;candidate.coherent=(props.memoryTypes[index].propertyFlags&VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)!=0;if(data){std::memcpy(candidate.mapped,data,static_cast<std::size_t>(bytes));if(!candidate.coherent)FlushHostMemory(host.device(),candidate.memory);}return candidate;
         }catch(...){DestroyBuffer(candidate);throw;}
     }
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
     StaticBuffers* CacheStatic(const AtomicMesh& mesh,const void* key,const std::weak_ptr<void>& lease,bool prepared){
         const auto vb=VkDeviceSize(mesh.vertices.size())*sizeof(AtomicVertex);
         const auto ib=VkDeviceSize(mesh.indices.size())*sizeof(std::uint32_t);
@@ -765,7 +801,7 @@ struct AtomicRaster::Impl {
         const auto base=VkDeviceSize(*first)*staticBlockBytes;
         try{
             // Whole-allocation flushes must not overlap a GPU reader.
-            if(!page->storage.coherent && host.queuedShadowPasses())host.WaitFrameSubmission();
+            if(!page->storage.coherent && (host.queuedShadowPasses() || host.frameSlotCount()>1))host.WaitFrameSubmission();
             auto* destination=static_cast<std::byte*>(page->storage.mapped)+base;
             std::memcpy(destination,mesh.vertices.data(),static_cast<std::size_t>(vb));
             std::memcpy(destination+indexOffset,mesh.indices.data(),static_cast<std::size_t>(ib));
@@ -810,6 +846,20 @@ AtomicRaster::~AtomicRaster()=default;
 std::size_t AtomicRaster::PipelineCacheSize() const noexcept{return impl_->pipelines.size();}
 void AtomicRaster::SetProfiling(bool enabled){if(!impl_->renderDevice.resourceChangesAllowed())throw std::logic_error("atomic profiling requires idle device");impl_->profiling=enabled;impl_->metrics={};}
 AtomicRasterMetrics AtomicRaster::Metrics()const noexcept{return impl_->metrics;}
+#ifdef PAL4_RGDS_STATIC_MESH
+void AtomicRaster::WarmSceneTexture(rw::Texture* source){
+    auto& s=*impl_;
+    if(s.lowMemory || s.ui || s.effect || s.cachedTextureBytes>=80ull*1024*1024 || !source || !source->raster)return;
+    const auto& r=*source->raster;
+    if(r.width<=0 || r.height<=0 || std::uint64_t(r.width)*r.height>512u*512u ||
+       r.depth!=32 || !r.pixels || r.format!=rw::Raster::C8888 || (r.privateFlags & rw::Raster::PRIVATELOCK_WRITE))return;
+    auto stamp=GetRasterTextureStamp(r);
+    if(!stamp || s.FindTexture({stamp->identity,stamp->revision,source->filterAddressing}))return;
+    Impl::CachedTexture* entry{};
+    s.UploadTexture(source,nullptr,&entry);
+    if(entry)entry->prefetched=true;
+}
+#endif
 void AtomicRaster::PrepareShaders() {
     auto& s=*impl_;
     if(!s.renderDevice.resourceChangesAllowed())throw std::logic_error("Vulkan shader lease requires an idle device");
@@ -837,7 +887,7 @@ bool AtomicRaster::PrimeStaticMesh(const AtomicMesh& mesh,const void* key,const 
 void AtomicRaster::Begin() {
     auto& s=*impl_;s.metrics={};ProfileScope timer(s.profiling?&s.metrics.beginMs:nullptr);const auto pass=ActiveRenderPass(s.renderDevice);
     s.activeFrame=&s.frameResources.at(s.host.frameSlot());
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
     // BeginFrame or BeginOffscreen already completed this slot's prior GPU use.
     s.TrimStatic();
 #else
@@ -860,7 +910,7 @@ void AtomicRaster::Begin() {
     VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pool.maxSets=8192;pool.poolSizeCount=2;pool.pPoolSizes=poolSizes;
     if(!frame.descriptorPool)Check(vkCreateDescriptorPool(s.host.device(),&pool,nullptr,&frame.descriptorPool),"create texture descriptor pool");
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
     if(!s.persistentDescriptorPool && !s.persistentPoolUnavailable){
         pool.maxSets=Impl::persistentLimit;pool.poolSizeCount=1;pool.flags=0;
         VkDescriptorPool persistent{};
@@ -975,7 +1025,11 @@ void AtomicRaster::Impl::BuildPipelines(PipelineSet& p,VkRenderPass pass,VkSampl
     info.pColorBlendState=&blend;info.pDepthStencilState=&depth;info.pDynamicState=&dynamic;info.layout=s.layout;info.renderPass=pass;
     const auto createPipeline=[&](VkPipeline& output,const char* name){
         const auto attempt=CreateAtomicPipeline(info,[&](const VkGraphicsPipelineCreateInfo& request){
-            return s.createPipelines(s.host.device(),VK_NULL_HANDLE,1,&request,nullptr,&output);
+            VkPipelineCache cache=VK_NULL_HANDLE;
+#ifdef PAL4_RGDS_STATIC_MESH
+            cache=s.compilerCache->handle;
+#endif
+            return s.createPipelines(s.host.device(),cache,1,&request,nullptr,&output);
         });
         if(attempt.result==VK_SUCCESS)return;
         const auto formats=ActiveAttachmentFormats(s.renderDevice);
@@ -1086,12 +1140,12 @@ void AtomicRaster::Record(const AtomicMesh& mesh,const std::array<float,16>& ini
             // A previous owner may still be referenced by this recording.
             transient();
         }else if(found!=s.staticBuffers.end()){
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
             found->second.lastFrame=s.staticFrame;
 #endif
             vertices=found->second.vertices;indices=found->second.indices;
         }else{
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
 #ifdef __SWITCH__
             // A new range may use the same mapped page as the other scene slot.
             s.host.WaitFrameSubmission();
@@ -1113,7 +1167,7 @@ void AtomicRaster::Record(const AtomicMesh& mesh,const std::array<float,16>& ini
 #endif
         }
     }else transient();
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
     if(s.profiling){s.metrics.staticBufferEntries=s.staticBuffers.size();s.metrics.staticBufferBytes=s.staticBytes;s.metrics.staticBufferEntryLimit=s.staticBufferEntryLimit;s.metrics.staticBufferPages=s.staticPages.size();}
 #endif
     auto& p=*s.activeSet;auto command=s.host.commandBuffer();
@@ -1261,6 +1315,16 @@ void AtomicRaster::Record(const AtomicMesh& mesh,const std::array<float,16>& ini
 
         };
         if(split){
+#ifdef PAL4_RGDS_STATIC_MESH
+            static const bool fastCutout=[]{
+                const auto* value=std::getenv("PAL4_RGDS_CUTOUT");
+                return value && *value=='1';
+            }();
+            if(staticKey && fastCutout){
+                draw(.25f,false);
+                continue;
+            }
+#endif
             draw(.5f,false);
             if(fringeNeeded)draw(.5f,true);
         }else draw(batch.alphaCutoff,false);

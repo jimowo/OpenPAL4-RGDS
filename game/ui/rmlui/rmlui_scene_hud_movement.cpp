@@ -72,6 +72,16 @@ struct RmlSceneHudMovement::Impl final : IMinimapSceneUiRunModeRuntime,
     portable::ChapterHost& host;
     Rml::Context& context;
     RmlSceneMinimap minimap;
+#ifdef PAL4_RGDS_STATIC_MESH
+    float deferredHudTime{};
+    bool deferLayout{};
+    Rml::Vector2i layoutSize{};
+#endif
+    void InvalidateHud(){
+#ifdef PAL4_RGDS_STATIC_MESH
+        deferLayout=false;
+#endif
+    }
     std::shared_ptr<portable::ControlPageView> page;
     std::shared_ptr<portable::ControlPageView> marker_page;
     std::function<std::shared_ptr<portable::ControlPageView>()> create_progress;
@@ -80,6 +90,9 @@ struct RmlSceneHudMovement::Impl final : IMinimapSceneUiRunModeRuntime,
     MinimapSceneUiState state;
     std::map<std::string,std::uint32_t,std::less<>> image_ids;
     std::vector<portable::UiImage> images;
+#ifdef PAL4_RGDS_STATIC_MESH
+    std::array<std::uint32_t,4> movementImages{};
+#endif
     std::optional<std::uint32_t> displayed_mode;
     std::optional<bool> displayed_jump_hint;
     std::optional<std::string> displayed_timer;
@@ -210,15 +223,17 @@ struct RmlSceneHudMovement::Impl final : IMinimapSceneUiRunModeRuntime,
         if(dimensions.x<=0 || dimensions.y<=0)return;
         const auto current=std::pair{hud_layout,dimensions};
         if(marker_layout==current)return;
-        marker_layout=current;
+        InvalidateHud();marker_layout=current;
         marker_corner=LayoutSceneSkillPane(*marker_page,hud_layout,dimensions.x,dimensions.y);
     }
 
     void Sync() {
         portable::profile::Scope stage("hud.scene.sync");
         if (!Interactive()) { Hide(); return; }
+        if(minimap.Presented()!=MinimapSceneActive())InvalidateHud();
         minimap.Sync(MinimapSceneActive());
         const bool marker_ready=ArenaSkillButtonsEnabled()&&minimap.Presented()&&host.arena_skill_state&&host.arena_signpost_backend&&host.scene_renderer&&host.effect_playback;
+        if(marker_ready!=marker_page->Presented())InvalidateHud();
         if(marker_ready && !marker_page->Presented()){
             marker_page->SetPresented(true);marker_page->SetClipped("Root",false);
             marker_page->SetVisible("ImgMinimap",false);marker_page->SetVisible("zuoxia1",false);
@@ -231,7 +246,7 @@ struct RmlSceneHudMovement::Impl final : IMinimapSceneUiRunModeRuntime,
             const auto role=host.players.Slots()[host.players.Leader()].role.Number("ROLE_ID");
             if(displayed_skill_role!=role){
                 BindSceneSkillButton(*marker_page,assets,role);
-                displayed_skill_role=role;
+                InvalidateHud();displayed_skill_role=role;
             }
         }
         if (!page->Presented()) {
@@ -248,11 +263,11 @@ struct RmlSceneHudMovement::Impl final : IMinimapSceneUiRunModeRuntime,
         if(!displayed_timer || *displayed_timer!=timer){
             page->SetText("StaticTimer",timer);
             page->SetVisible("StaticTimer",!timer.empty());
-            displayed_timer=std::string(timer);
+            InvalidateHud();displayed_timer=std::string(timer);
         }
         if (displayed_jump_hint != host.scene_ui.jump_hint_visible) {
             page->SetVisible("ImgJumpHint",host.scene_ui.jump_hint_visible);
-            displayed_jump_hint = host.scene_ui.jump_hint_visible;
+            InvalidateHud();displayed_jump_hint = host.scene_ui.jump_hint_visible;
         }
         if(host.scene_ui.jump_hint_visible){
             const auto viewport=context.GetDimensions();
@@ -265,7 +280,7 @@ struct RmlSceneHudMovement::Impl final : IMinimapSceneUiRunModeRuntime,
             const std::array local{position[0]-jump_hint_root[0],position[1]-jump_hint_root[1]};
             if (displayed_jump_hint_position!=local) {
                 page->SetPosition("ImgJumpHint",local);
-                displayed_jump_hint_position=local;
+                InvalidateHud();displayed_jump_hint_position=local;
             }
         }
         UpdateCharacterMovementState(1);
@@ -292,6 +307,10 @@ struct RmlSceneHudMovement::Impl final : IMinimapSceneUiRunModeRuntime,
     }
 
     void Hide() {
+#ifdef PAL4_RGDS_STATIC_MESH
+        deferredHudTime=0;
+        deferLayout=false;
+#endif
         minimap.Sync(false);
         Cancel();
         if(progress)progress->SetCharge(false,0.f);
@@ -329,7 +348,7 @@ struct RmlSceneHudMovement::Impl final : IMinimapSceneUiRunModeRuntime,
             const auto image=UiIconCatalog::GetIconImageForPlayerState(leader,3+i,player102,*this);
             page->SetButtonImage(system_button,static_cast<unsigned>(states[i]),images.at(image-1));
         }
-        displayed_portrait=portrait;
+        InvalidateHud();displayed_portrait=portrait;
     }
 
 #if defined(__ANDROID__) || defined(PAL4_IOS)
@@ -409,8 +428,18 @@ struct RmlSceneHudMovement::Impl final : IMinimapSceneUiRunModeRuntime,
         if (!page->Presented()) return;
         const auto mode=host.controller.State().input.mode;
         if (displayed_mode==mode) return;
+#ifdef PAL4_RGDS_STATIC_MESH
+        movementImages.fill(0);
+#endif
         MinimapSceneUiMovementDisplay::Update(state,*this);
-        displayed_mode = mode;
+#ifdef PAL4_RGDS_STATIC_MESH
+        // Apply all four states together to refresh the control only once.
+        if(std::all_of(movementImages.begin(),movementImages.end(),[](auto id){return id!=0;})){
+            page->SetButtonImages(run_button,{images.at(movementImages[0]-1),images.at(movementImages[1]-1),
+                                             images.at(movementImages[2]-1),images.at(movementImages[3]-1)});
+        }
+#endif
+        InvalidateHud();displayed_mode = mode;
     }
     std::uint32_t GetImage(std::string_view imageset,std::string_view name) override {
         return GetImage(GetImageset(imageset),name);
@@ -428,7 +457,11 @@ struct RmlSceneHudMovement::Impl final : IMinimapSceneUiRunModeRuntime,
         return id;
     }
     void SetButtonImage(std::uint32_t,std::string_view,MinimapButtonImageState image_state,std::uint32_t image) override {
+#ifdef PAL4_RGDS_STATIC_MESH
+        movementImages.at(static_cast<unsigned>(image_state))=image;
+#else
         page->SetButtonImage(run_button,static_cast<unsigned>(image_state),images.at(image-1));
+#endif
     }
     void RequestRedraw(std::uint32_t) override {}
     std::uint32_t InputManager() override { return 1; }
@@ -440,6 +473,7 @@ RmlSceneHudMovement::RmlSceneHudMovement(portable::ChapterHost& host, Rml::Conte
     : impl_(std::make_unique<Impl>(host,context,root,std::move(reader))) {}
 RmlSceneHudMovement::~RmlSceneHudMovement() = default;
 HudCorner RmlSceneHudMovement::SyncLayout(HudLayoutMode mode) {
+    if(impl_->hud_layout!=mode)impl_->InvalidateHud();
     impl_->hud_layout=mode;
     impl_->SyncMarkerLayout();
     auto corner=impl_->minimap.SyncLayout(mode);
@@ -453,9 +487,25 @@ void RmlSceneHudMovement::Sync() { impl_->Sync(); }
 void RmlSceneHudMovement::Draw(float elapsed) {
     portable::profile::Scope stage("hud.scene.draw");
     // ControlPage Draw renders the shared context, including the HUD.
-    if(impl_->progress && impl_->progress->Presented())impl_->progress->Draw(elapsed);
+    if(impl_->progress && impl_->progress->Presented()){impl_->InvalidateHud();impl_->progress->Draw(elapsed);}
     else if(impl_->page->Presented()) {
+#ifdef PAL4_RGDS_STATIC_MESH
+        // Keep drawing each frame. Only defer layout on the exploration HUD.
+        const auto size=impl_->context.GetDimensions();
+        const float dt=elapsed+impl_->deferredHudTime;
+        if(impl_->deferLayout && size==impl_->layoutSize && dt<0.08f &&
+           impl_->context.GetNextUpdateDelay()>dt && impl_->Interactive() && impl_->MinimapSceneActive()){
+            impl_->deferredHudTime=dt;
+        }else{
+            portable::profile::Scope update("hud.scene.rml_update");
+            impl_->layoutSize=size;
+            impl_->page->Update(dt);
+            impl_->deferredHudTime=0;
+            impl_->deferLayout=impl_->Interactive() && impl_->MinimapSceneActive();
+        }
+#else
         { portable::profile::Scope update("hud.scene.rml_update");impl_->page->Update(elapsed); }
+#endif
         { portable::profile::Scope render("hud.scene.rml_render");impl_->context.Render(); }
     }
 }
@@ -467,6 +517,7 @@ void RmlSceneHudMovement::HideMinimapIfBlocked() {
 bool RmlSceneHudMovement::ToggleMinimap() {
     if (!impl_->Interactive() || !impl_->MinimapSceneActive()) return false;
     impl_->minimap.Sync(true);
+    impl_->InvalidateHud();
     return impl_->minimap.Toggle();
 }
 bool RmlSceneHudMovement::PlaceMarker(){return impl_->PlaceMarker();}
@@ -481,6 +532,7 @@ void RmlSceneHudMovement::PointerMove(float x,float y
     ,bool androidTouch
 #endif
 ) {
+    if(impl_->cursor[0]!=x || impl_->cursor[1]!=y)impl_->InvalidateHud();
     impl_->cursor = {x,y};
     if (impl_->page->Presented() && impl_->Interactive()) impl_->page->PointerMove(x,y);
 #if defined(__ANDROID__) || defined(PAL4_IOS)
@@ -499,12 +551,13 @@ bool RmlSceneHudMovement::PrefersTouchPointer(float x,float y) {
     return impl_->Hit(x,y) || impl_->minimap.ContainsPoint(x,y) || impl_->TouchMarkerHit(x,y).has_value();
 }
 #endif
-bool RmlSceneHudMovement::PointerDown() { return impl_->PointerDown(); }
-bool RmlSceneHudMovement::PointerUp() { return impl_->PointerUp(); }
-void RmlSceneHudMovement::PointerCancel() { impl_->Cancel(); }
+bool RmlSceneHudMovement::PointerDown() { impl_->InvalidateHud();return impl_->PointerDown(); }
+bool RmlSceneHudMovement::PointerUp() { impl_->InvalidateHud();return impl_->PointerUp(); }
+void RmlSceneHudMovement::PointerCancel() { impl_->InvalidateHud();impl_->Cancel(); }
 bool RmlSceneHudMovement::TakeSystemRequest() { return std::exchange(impl_->system_requested,false); }
 bool RmlSceneHudMovement::TakeHelpRequest() { return std::exchange(impl_->help_requested,false); }
 void RmlSceneHudMovement::SetHelpAvailable(bool available) {
+    if(impl_->help_available!=available)impl_->InvalidateHud();
     impl_->help_available=available;
     if(!available){impl_->help_requested=false;impl_->Cancel();}
     if(impl_->page->Presented())impl_->page->SetVisible(help_button,available);

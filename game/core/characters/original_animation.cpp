@@ -48,7 +48,23 @@ std::shared_ptr<const AnimationClip> OriginalAnimationStore::Get(std::string_vie
     if(auto clip=found->second.lock())return clip;
     const auto bytes=read_(found->first);
     auto clip=std::make_shared<const AnimationClip>(ReadOriginalAnimation(bytes,found->first,hierarchy_));
-    found->second=clip;return clip;
+    found->second=clip;
+#ifdef PAL4_RGDS_ANIMATION_CACHE
+    // Short walk/run transitions release both playback references. Keep a
+    // bounded set of immutable clips alive through the store's weak entries.
+    // No store, callbacks or playback state are retained.
+    if(bytes.size()<=256*1024){
+        std::size_t cost=sizeof(AnimationClip)+clip->tracks.capacity()*sizeof(AnimationTrack);
+        if(clip->original_bytes)cost+=clip->original_bytes->capacity();
+        for(const auto& track:clip->tracks)cost+=track.keys.capacity()*sizeof(AnimationKey);
+        if(cost<=640*1024){
+            static thread_local std::shared_ptr<const AnimationClip> recent[8];
+            static thread_local unsigned next{};
+            recent[next++%8]=clip;
+        }
+    }
+#endif
+    return clip;
 }
 void LoadOriginalAnimations(Actor& actor,std::span<const std::uint8_t> dff,const std::function<std::vector<std::uint8_t>(std::string_view)>& read){
     if(actor.clips.empty())return;

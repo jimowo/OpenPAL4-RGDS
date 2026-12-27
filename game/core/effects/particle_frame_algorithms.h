@@ -287,6 +287,10 @@ std::uint32_t SimulateParticles(
                 static_cast<double>(ExternalFloat(runtime, data + 4u)) * delta +
                 record.ReadFloat(16u)));
         }
+        // Colour and size depend only on the current age and curve, unlike
+        // rotation and position. Compute them at the final visible step.
+        if constexpr(requires {runtime.DeferAppearance(age, age, delta, index);})
+            if(runtime.DeferAppearance(age,record.ReadFloat(8u),delta,index-1u))continue;
         if (SimulationByte<3u>(state) != 0u) {
             record.WriteWord(28u, SimulationWord<212u>(state));
             record.WriteWord(32u, SimulationWord<216u>(state));
@@ -331,10 +335,22 @@ int RenderTank(
 
     for (std::int32_t index = 0;
          index < static_cast<std::int32_t>(state.ReadWord(204u)); ++index) {
+        // During pre-roll only slots about to expire need their last live
+        // attributes saved. The final step always writes the complete tank.
+        if constexpr(requires {runtime.NextPackedSlot(0u,0u);}) {
+            const auto count=state.ReadWord(204u);
+            const auto slot=runtime.NextPackedSlot(index,count);
+            if(slot>=count)break;
+            const auto skipped=slot-static_cast<unsigned>(index);
+            position.Skip(skipped);color.Skip(skipped);size.Skip(skipped);
+            uv.Skip(skipped);rotation.Skip(skipped);
+            index=static_cast<std::int32_t>(slot);
+        }
         const auto item = runtime.ReadWord(
             state.ReadWord(160u) + static_cast<std::uint32_t>(index) * 4u);
         auto record = OpenParticleRecord(runtime, item);
         if (record.ReadByte(0u) == 0u) {
+            if constexpr(requires {runtime.InactiveSlot(index);})runtime.InactiveSlot(index);
             for (std::uint32_t channel = 0u; channel < 4u; ++channel)
                 WriteStreamByte(runtime, color, channel, 0u);
         } else {

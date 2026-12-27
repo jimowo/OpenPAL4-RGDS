@@ -3,6 +3,13 @@
 #include "core/resources/game_path.h"
 #include "core/scene/game_scene_renderer.h"
 #include "media.h"
+#ifdef PAL4_RGDS_STATIC_MESH
+#include "core/scene/floor_attributes.h"
+#include "core/session/scene_music.h"
+#include "core/resources/original_database.h"
+#include <chrono>
+#include <cstdlib>
+#endif
 #include "sdl_clock.h"
 #include "media/audio/audio.h"
 #include "media/video/movie_player.h"
@@ -88,6 +95,42 @@ void Media::StartMovie(std::string_view name){
     }
     throw std::runtime_error("original movie member is missing from VideoA and VideoB: "+std::string(name));
 }
+#ifdef PAL4_RGDS_STATIC_MESH
+void Media::PrepareCombatTrack(){
+    if(!host_.arena || !host_.floor_attributes || !host_.game_media)return;
+    const auto& scene=host_.arena->description;
+    if(scene.world==predicted_world_ && scene.scene==predicted_scene_)return;
+    if(combat_track_.valid() && combat_track_.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
+    const auto area=ResolveCombatArea(host_.combat_areas,scene.world,
+        static_cast<std::int32_t>(host_.floor_attributes->CurrentAlpha()),
+        static_cast<std::int32_t>(host_.floor_attributes->FallbackAlpha()));
+    if(area.empty())return;
+    predicted_world_=scene.world;predicted_scene_=scene.scene;
+    // Evaluate the original selector with private globals and a private queue.
+    // Only the real playback command can select a track or affect the mixer.
+    auto globals=host_.game_globals;
+    MediaServices prediction(*host_.game_media,1);
+    prediction.StartCombatMusic(area,scene.scene,globals,ReadChapterScript(host_,"music.csb"));
+    while(auto command=prediction.TakeCommand()){
+        if(command->kind!=MediaKind::play_music)continue;
+        const auto& member=command->music.member;
+        if(member.size()<5 || !member.ends_with(".mp3"))return;
+        const auto path=ResolveOriginalPath(host_.game_data+"/Music/"+member.substr(0,member.size()-4)+".smp");
+        const auto modified=std::filesystem::last_write_time(path);
+        const auto size=std::filesystem::file_size(path);
+        if(size>6u*1024*1024)return;
+        for(const auto& track:tracks_)if(track.archive==path && track.member==member &&
+            track.modified==modified && track.file_size==size)return;
+        predicted_member_=member;
+        combat_track_=std::async(std::launch::async,[path,modified,size,member]{
+            std::ifstream input(path,std::ios::binary);
+            PackageReader reader(input);
+            return Track{path,modified,size,member,reader.Read(member)};
+        });
+        break;
+    }
+}
+#endif
 std::vector<std::uint8_t> Media::ReadMusic(const std::string& member){
     const auto path=ResolveOriginalPath(host_.game_data+"/Music/"+member.substr(0,member.size()-4)+".smp");
     std::error_code ec;
@@ -101,19 +144,40 @@ std::vector<std::uint8_t> Media::ReadMusic(const std::string& member){
                 break;
             }
             tracks_.splice(tracks_.begin(),tracks_,it);
+#ifdef PAL4_RGDS_STATIC_MESH
+            if(std::getenv("PAL4_RGDS_QA"))host_.trace<<"music cache hit "<<member<<'\n';
+#endif
             return tracks_.front().bytes;
         }
     }
-    std::ifstream input(path,std::ios::binary);
-    if(!input)throw std::runtime_error("original music package is missing");
-    PackageReader package(input);
-    auto bytes=package.Read(member);
-    // Field -> battle -> victory -> field. Bound both size and track count.
+    std::vector<std::uint8_t> bytes;
+#ifdef PAL4_RGDS_STATIC_MESH
+    if(!ec && member==predicted_member_ && combat_track_.valid() &&
+       combat_track_.wait_for(std::chrono::seconds(0))==std::future_status::ready){
+        try{
+            auto track=combat_track_.get();
+            if(track.archive==path && track.member==member && track.modified==modified && track.file_size==fileSize){
+                bytes=std::move(track.bytes);
+                if(std::getenv("PAL4_RGDS_QA"))host_.trace<<"combat track prefetch hit "<<member<<'\n';
+            }
+        }catch(const std::exception&){/* A speculative read must never prevent normal playback. */}
+    }
+    constexpr unsigned max_tracks=4;
+#else
+    constexpr unsigned max_tracks=3;
+#endif
+    if(bytes.empty()){
+        std::ifstream input(path,std::ios::binary);
+        if(!input)throw std::runtime_error("original music package is missing");
+        PackageReader package(input);
+        bytes=package.Read(member);
+    }
+    // Keep the field track through a story cue, battle and victory cue.
     constexpr std::size_t budget=12u*1024*1024;
     if(!ec && bytes.size()<=budget){
         auto used=bytes.size();
         for(const auto& track:tracks_)used+=track.bytes.size();
-        while(tracks_.size()>=3 || used>budget){
+        while(tracks_.size()>=max_tracks || used>budget){
             used-=tracks_.back().bytes.size();
             tracks_.pop_back();
         }
@@ -125,6 +189,18 @@ void Media::StartMusic(const MediaCommand& command){
     auto bytes=ReadMusic(command.music.member);
     if(!audio_)audio_=std::make_unique<Audio>(MakeAudioBindings(host_));
     audio_->PlayMusic(std::move(bytes),command.music,command.id);
+#ifdef PAL4_RGDS_STATIC_MESH
+    try{PrepareCombatTrack();}
+    catch(const std::exception& e){host_.trace<<"combat track prefetch skipped: "<<e.what()<<'\n';}
+    if(host_.arena && !audio_->EncounterReady()){
+        try{
+            portable::SoundCommand cue;
+            cue.member="WA14.wav";
+            cue.bytes=host_.ReadSound("gamedata\\PALSound\\"+cue.member);
+            audio_->PrepareEncounter(cue);
+        }catch(const std::exception& e){host_.trace<<"encounter sound prefetch skipped: "<<e.what()<<'\n';}
+    }
+#endif
 }
 void Media::Poll(){profile::Scope profile_scope("media.poll");
     if(host_.media_cancel_pending){if(pending_ && pending_->kind==MediaKind::movie)RecordMovieEvent(MovieEventKind::cancelled);ResetMovie();audio_.reset();pending_.reset();host_.media_cancel_pending=false;}
@@ -160,7 +236,13 @@ void Media::Poll(){profile::Scope profile_scope("media.poll");
         if(command->kind==SoundCommandKind::stop){if(audio_)audio_->StopSound(command->handle);continue;}
         if(command->kind==SoundCommandKind::pause || command->kind==SoundCommandKind::resume){if(audio_)audio_->PauseSound(command->handle,command->kind==SoundCommandKind::pause);continue;}
         try{if(movie_)throw std::runtime_error("sound during movie audio handoff is not bound");if(!audio_)audio_=std::make_unique<Audio>(MakeAudioBindings(host_));audio_->PlaySound(*command);}
-        catch(const std::exception& error){host_.trace<<"audio mixer sound failed="<<error.what()<<std::endl;host_.sound_services->Event(command->generation,command->handle,"failed",error.what());}
+        catch(const std::exception& error){host_.trace<<"audio mixer sound failed="<<error.what()<<std::endl;host_.sound_services->Event(command->generation,command->handle,"failed",error.what());continue;}
+#ifdef PAL4_RGDS_STATIC_MESH
+        if(command->member=="WA14.wav"){
+            try{audio_->PrepareRewards(host_.game_data);}
+            catch(const std::exception& e){host_.trace<<"reward prefetch skipped: "<<e.what()<<'\n';}
+        }
+#endif
     }}
 }
 void Media::PlayTitleMovie(std::string_view name){

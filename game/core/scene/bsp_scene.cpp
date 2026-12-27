@@ -1,3 +1,5 @@
+#include <future>
+#include <set>
 #include "core/scene/bsp_scene.h"
 #include "rw_collision_stream.h"
 #include "core/scene/bsp_world_source.h"
@@ -18,7 +20,7 @@ Layout SectorLayout(std::uint32_t flags,std::uint32_t vertices,std::uint32_t tri
     throw std::runtime_error("unsupported BSP sector layout");
 }
 }
-Scene ReadBspScene(std::span<const std::uint8_t> bytes,std::optional<std::span<const std::uint8_t>> config,const std::function<std::optional<Texture>(std::string_view)>& load_texture,const std::function<std::optional<Texture>(std::string_view)>& load_lightmap){
+Scene ReadBspScene(std::span<const std::uint8_t> bytes,std::optional<std::span<const std::uint8_t>> config,const std::function<std::optional<Texture>(std::string_view)>& load_texture,const std::function<std::optional<Texture>(std::string_view)>& load_lightmap,const std::function<std::optional<Texture>(std::string_view)>& worker_texture){
     Input in(bytes);
     Scene result;
     // GameArenaSceneResourceLoader sets these before trying to open the
@@ -43,7 +45,50 @@ Scene ReadBspScene(std::span<const std::uint8_t> bytes,std::optional<std::span<c
         Need(source->minimum[axis]<=source->maximum[axis],"invalid BSP world bounds");
     }
     struct Bind {std::int32_t diffuse,light;std::array<std::uint8_t,4> color;std::array<std::string,8> uv_animations;};std::vector<Bind> bindings;std::map<std::string,std::int32_t> textures;std::uint64_t image_bytes=0;
-    auto texture_id=[&](const std::string& name,bool light){if(name.empty())return std::int32_t(-1);Need(bool(load_texture) && name.size()<=255 && name.find_first_of("\\/:")==name.npos && name.find("..") == name.npos,"invalid BSP texture name");std::string key=name;for(auto& c:key)if(c>='A' && c<='Z')c=static_cast<char>(c-'A'+'a');if(auto it=textures.find(key);it!=textures.end())return it->second;std::optional<Texture> image;if(light && load_lightmap)image=load_lightmap(name);else image=load_texture(name);if(!image)return std::int32_t(-1);const auto size=std::uint64_t(image->width)*image->height*4;Need(image->width && image->height && image->width<=4096 && image->height<=4096 && image->rgba.size()==size && size<=64ull*1024*1024 && image_bytes+size<=384ull*1024*1024,"invalid BSP texture");image_bytes+=size;Need(result.textures.size()<4096,"too many BSP textures");const auto id=static_cast<std::int32_t>(result.textures.size());result.textures.push_back(std::move(*image));textures.emplace(key,id);return id;};
+    // Decode a small batch ahead on an independent reader. Only the caller assigns
+    // texture IDs, validates the byte budget and handles missing materials.
+    std::vector<std::string> order;
+    if(worker_texture){
+        std::set<std::string> seen;
+        auto collect=[&](const std::string& name){
+            if(name.empty() || name.size()>255 || name.find_first_of("\\/:")!=name.npos ||
+               name.find("..")!=name.npos)return;
+            auto key=name;
+            for(auto& c:key)if(c>='A' && c<='Z')c+=32;
+            if(seen.insert(key).second)order.push_back(name);
+        };
+        for(const auto& m:materials){collect(m.texture);if(config)collect(m.lightmap);}
+    }
+    using Batch=std::vector<std::optional<Texture>>;
+    std::future<Batch> pending_texture;
+    Batch ready;
+    std::size_t worker_start=0;
+    std::size_t cursor=0;
+    auto read_image=[&](const std::string& name,bool light){
+        if(cursor<order.size() && order[cursor]==name){
+            const auto index=cursor++;
+            if(index==worker_start && pending_texture.valid())ready=pending_texture.get();
+            if(index>=worker_start && index-worker_start<ready.size())
+                return std::move(ready[index-worker_start]);
+            if(!pending_texture.valid() && cursor<order.size()){
+                ready.clear();
+                const auto count=std::min<std::size_t>(4,(order.size()-index)/2);
+                worker_start=index+count;
+                pending_texture=std::async(std::launch::async|std::launch::deferred,
+                    [&,start=worker_start,count]{
+                        Batch batch;
+                        std::size_t bytes=0;
+                        for(std::size_t i=0;i<count && bytes<4*1024*1024;++i){
+                            auto& image=batch.emplace_back(worker_texture(order[start+i]));
+                            if(image)bytes+=image->rgba.size();
+                        }
+                        return batch;
+                    });
+            }
+        }
+        return light && load_lightmap?load_lightmap(name):load_texture(name);
+    };
+    auto texture_id=[&](const std::string& name,bool light){if(name.empty())return std::int32_t(-1);Need(bool(load_texture) && name.size()<=255 && name.find_first_of("\\/:")==name.npos && name.find("..") == name.npos,"invalid BSP texture name");std::string key=name;for(auto& c:key)if(c>='A' && c<='Z')c=static_cast<char>(c-'A'+'a');if(auto it=textures.find(key);it!=textures.end())return it->second;auto image=read_image(name,light);if(!image)return std::int32_t(-1);const auto size=std::uint64_t(image->width)*image->height*4;Need(image->width && image->height && image->width<=4096 && image->height<=4096 && image->rgba.size()==size && size<=64ull*1024*1024 && image_bytes+size<=384ull*1024*1024,"invalid BSP texture");image_bytes+=size;Need(result.textures.size()<4096,"too many BSP textures");const auto id=static_cast<std::int32_t>(result.textures.size());result.textures.push_back(std::move(*image));textures.emplace(key,id);return id;};
     for(const auto& m:materials)bindings.push_back({texture_id(m.texture,false),config?texture_id(m.lightmap,true):-1,m.color,m.uv_animations});
     source->texture_names.resize(result.textures.size());
     for(const auto& [name,index]:textures)source->texture_names.at(index)=name;

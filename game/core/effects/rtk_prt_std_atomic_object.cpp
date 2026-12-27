@@ -82,7 +82,7 @@ std::uint8_t RtkPrtStdAtomicObject::Update(
                          static_cast<double>(std::bit_cast<float>(
                              0x3b03126fu));
     std::uint8_t result = 0u;
-    for (std::uint32_t i = 0u; i != 500u; ++i) {
+    for (std::uint32_t i = 0u; i != preRenderSteps; ++i) {
         const auto argument =
             runtime.ReadWord(state.words[4u] + 48u);
         result = runtime.UpdateState(

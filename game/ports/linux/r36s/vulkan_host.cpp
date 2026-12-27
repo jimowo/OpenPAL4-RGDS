@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "display.h"
 #include "../../../render/vulkan/presentation_pacer.h"
 #include "../../../render/vulkan/render_preferences.h"
@@ -6,6 +7,7 @@
 #include "../../../render/vulkan/vulkan_host_memory.h"
 
 #include <chrono>
+#include "../../../core/base/frame_worker.h"
 #include <cstdio>
 #include <memory>
 #include <stdexcept>
@@ -59,8 +61,11 @@ public:
     void SetUncappedPresentation(bool) override {}
     VkPresentModeKHR presentationMode() const noexcept override { return VK_PRESENT_MODE_FIFO_KHR; }
     float sceneAnisotropy() const noexcept override { return sceneAnisotropy_; }
-    void WaitIdle() override { Check(vkDeviceWaitIdle(device_), "wait idle"); pending_ = false; }
+    void WaitIdle() override { DrainDisplay(); Check(vkDeviceWaitIdle(device_), "wait idle"); pending_ = false; }
     void WaitFrameSubmission() override;
+    std::uint32_t frameSlotCount() const noexcept override { return 2; }
+    bool queuedShadowPasses() const noexcept override { return true; }
+    std::uint32_t frameSlot() const noexcept override { return slot_; }
     void BindSwapchainRetirement(std::function<void()> callback) override {
         if (!callback || frame_ != Frame::Idle || retire_) throw std::logic_error("invalid retirement binding");
         retire_ = std::move(callback);
@@ -83,6 +88,26 @@ private:
     void Begin(Frame frame);
     void Submit();
     void RecordReadback();
+    void CompleteDisplay(Clock::time_point,std::uint32_t);
+    portable::FrameWorker displayJobs_[3];
+    std::mutex orderMutex_;
+    std::condition_variable orderChanged_;
+    std::uint64_t submitted_{},displayed_{};
+    void DrainDisplay(){
+        std::exception_ptr error;
+        for(auto& job:displayJobs_)try{job.Wait();}catch(...){error=std::current_exception();}
+        if(error)std::rethrow_exception(error);
+    }
+    void OrderedDisplay(Clock::time_point start,std::uint32_t index,std::uint64_t ticket){
+        std::unique_lock lock(orderMutex_);
+        orderChanged_.wait(lock,[&]{return displayed_==ticket;});
+        std::exception_ptr error;
+        try{CompleteDisplay(start,index);}catch(...){error=std::current_exception();}
+        ++displayed_;
+        lock.unlock();
+        orderChanged_.notify_all();
+        if(error)std::rethrow_exception(error);
+    }
     std::unique_ptr<Display> display_;
     PresentationPacer pacer_;
     float sceneAnisotropy_{1.f};
@@ -94,13 +119,31 @@ private:
     VkFormat format_{};
     VkImage image_{};
     VkImageView view_{};
-    VkBuffer buffer_{};
-    VkDeviceMemory colorMemory_{}, readMemory_{};
-    void* pixels_{};
-    bool coherent_{}, pending_{};
+    struct Output {
+        VkBuffer buffer{};
+        VkDeviceMemory memory{};
+        VkFence fence{};
+        void* pixels{};
+        bool coherent{};
+    } outputs_[3];
+    VkDeviceMemory colorMemory_{};
+    bool pending_{}, measuring_{},pace60_{};
+    Clock::time_point nextDisplay_{};
+    unsigned over18_{},over20_{};
     VkCommandPool pool_{};
-    VkCommandBuffer cmd_{};
-    VkFence fence_{};
+    VkCommandBuffer cmd_{}, commands_[2]{};
+    std::uint32_t slot_{}, lastSubmitted_{1};
+    // Readback buffers can outlive GPU use of the two command slots.
+    std::uint32_t output_{},lastOutput_{2};
+    VkFence auxiliaryFence_{},lastFence_{};
+    std::uint32_t auxiliaryCount_{},mainCount_{};
+    Clock::time_point cpuStart_{};
+    double cpuMs_{};
+    bool extraSlot_{};
+    Clock::time_point previousPresent_{};
+    unsigned slowFrames_{},lateFrames_{};
+    double worst_{};
+
     Frame frame_{};
     std::function<void()> retire_;
     Clock::time_point interval_{};
@@ -109,13 +152,17 @@ private:
 };
 
 R36sHost::~R36sHost() {
+    try{DrainDisplay();}catch(...){}
     if (device_) vkDeviceWaitIdle(device_);
     if (retire_) retire_();
     if (pool_) vkDestroyCommandPool(device_, pool_, nullptr);
-    if (fence_) vkDestroyFence(device_, fence_, nullptr);
-    if (pixels_) vkUnmapMemory(device_, readMemory_);
-    if (buffer_) vkDestroyBuffer(device_, buffer_, nullptr);
-    if (readMemory_) vkFreeMemory(device_, readMemory_, nullptr);
+    if(auxiliaryFence_)vkDestroyFence(device_,auxiliaryFence_,nullptr);
+    for(auto& slot:outputs_){
+        if(slot.fence)vkDestroyFence(device_,slot.fence,nullptr);
+        if(slot.pixels)vkUnmapMemory(device_,slot.memory);
+        if(slot.buffer)vkDestroyBuffer(device_,slot.buffer,nullptr);
+        if(slot.memory)vkFreeMemory(device_,slot.memory,nullptr);
+    }
     if (view_) vkDestroyImageView(device_, view_, nullptr);
     if (image_) vkDestroyImage(device_, image_, nullptr);
     if (colorMemory_) vkFreeMemory(device_, colorMemory_, nullptr);
@@ -161,6 +208,9 @@ void R36sHost::SelectGpu(std::uint32_t requestedAnisotropy) {
 
 void R36sHost::Initialize(RenderPreferences preferences) {
     const auto start = Clock::now();
+    // On BananaOS the Mali Vulkan driver may open card0 during initialization.
+    // Reserve the display first so that our scanout descriptor owns DRM master.
+    if (std::getenv("PAL4_RGDS_PANEL")) display_ = std::make_unique<Display>();
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "OpenPAL4";
     app.apiVersion = VK_API_VERSION_1_0;
@@ -168,6 +218,8 @@ void R36sHost::Initialize(RenderPreferences preferences) {
     instance.pApplicationInfo = &app;
     Check(vkCreateInstance(&instance, nullptr, &instance_), "create instance");
     pacer_ = PresentationPacer(preferences.frameRateLimit);
+    const auto* pace=std::getenv("PAL4_RGDS_PACE");
+    pace60_=preferences.frameRateLimit==60 || (!preferences.frameRateLimit && pace && *pace=='1');
     SelectGpu(preferences.anisotropy);
     const float priority = 1;
     VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -191,14 +243,15 @@ void R36sHost::Initialize(RenderPreferences preferences) {
     VkCommandBufferAllocateInfo command{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     command.commandPool = pool_;
     command.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    command.commandBufferCount = 1;
-    Check(vkAllocateCommandBuffers(device_, &command, &cmd_), "allocate command buffer");
+    command.commandBufferCount = frameSlotCount();
+    Check(vkAllocateCommandBuffers(device_, &command, commands_), "allocate command buffer");
     VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    Check(vkCreateFence(device_, &fence, nullptr, &fence_), "create fence");
+    Check(vkCreateFence(device_, &fence, nullptr, &auxiliaryFence_), "create offscreen fence");
+    for(auto& slot:outputs_)Check(vkCreateFence(device_, &fence, nullptr, &slot.fence), "create fence");
     CreateTarget();
-    display_ = std::make_unique<Display>();
+    if (!display_) display_ = std::make_unique<Display>();
     std::fprintf(stderr, "R36S Vulkan: %ux%u %s readback=%s startup=%.1fms\n", size.width, size.height,
-        format_ == VK_FORMAT_R8G8B8A8_UNORM ? "RGBA" : "BGRA", coherent_ ? "coherent" : "invalidate",
+        format_ == VK_FORMAT_R8G8B8A8_UNORM ? "RGBA" : "BGRA", outputs_[0].coherent ? "coherent" : "invalidate",
         std::chrono::duration<double, std::milli>(Clock::now() - start).count());
 }
 
@@ -232,42 +285,52 @@ void R36sHost::CreateTarget() {
     view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     Check(vkCreateImageView(device_, &view, nullptr, &view_), "create color view");
 
-    VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    buffer.size = size.width * size.height * 4;
-    buffer.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    Check(vkCreateBuffer(device_, &buffer, nullptr, &buffer_), "create readback buffer");
-    vkGetBufferMemoryRequirements(device_, buffer_, &req);
-    alloc.allocationSize = req.size;
-    alloc.memoryTypeIndex = HostVisibleMemoryType(memory, req.memoryTypeBits);
-    // CPU reads every pixel; prefer cached memory even when it needs invalidation.
-    constexpr auto cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-    for (std::uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
-        if ((req.memoryTypeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & cached) == cached) {
-            alloc.memoryTypeIndex = i;
-            break;
+    for(auto& slot:outputs_){
+        VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        buffer.size = size.width * size.height * 4;
+        buffer.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        Check(vkCreateBuffer(device_, &buffer, nullptr, &slot.buffer), "create readback buffer");
+        vkGetBufferMemoryRequirements(device_, slot.buffer, &req);
+        alloc.allocationSize = req.size;
+        alloc.memoryTypeIndex = HostVisibleMemoryType(memory, req.memoryTypeBits);
+        // CPU reads every pixel; prefer cached memory even when it needs invalidation.
+        constexpr auto cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        for (std::uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
+            if ((req.memoryTypeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & cached) == cached) {
+                alloc.memoryTypeIndex = i;
+                break;
+            }
         }
+        slot.coherent = memory.memoryTypes[alloc.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        Check(vkAllocateMemory(device_, &alloc, nullptr, &slot.memory), "allocate readback memory");
+        Check(vkBindBufferMemory(device_, slot.buffer, slot.memory, 0), "bind readback memory");
+        Check(vkMapMemory(device_, slot.memory, 0, VK_WHOLE_SIZE, 0, &slot.pixels), "map readback memory");
     }
-    coherent_ = memory.memoryTypes[alloc.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    Check(vkAllocateMemory(device_, &alloc, nullptr, &readMemory_), "allocate readback memory");
-    Check(vkBindBufferMemory(device_, buffer_, readMemory_, 0), "bind readback memory");
-    Check(vkMapMemory(device_, readMemory_, 0, VK_WHOLE_SIZE, 0, &pixels_), "map readback memory");
 }
 
+// Both threads can wait on the same fence. Only the main thread owns pending_.
+// Recording the next frame can overlap CPU presentation of the previous one.
 void R36sHost::WaitFrameSubmission() {
     if (!pending_) return;
-    Check(vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX), "wait frame");
+    Check(vkWaitForFences(device_, 1, &lastFence_, VK_TRUE, UINT64_MAX), "wait frame");
     pending_ = false;
 }
 
 void R36sHost::Begin(Frame frame) {
     if (frame_ != Frame::Idle) throw std::logic_error("frame already active");
-    WaitFrameSubmission();
+    // Build the next command list using a distinct upload/descriptor slot.
+    // The single shared target is not written until Submit joins the last fence.
+    // Submit retires the preceding GPU submission before queueing the next.
+    // The alternate command slot is therefore safe for either kind of pass.
+    slot_=lastSubmitted_^1u;
+    output_=(lastOutput_+1u)%(pace60_?3u:2u);
+    cmd_=commands_[slot_];
     Check(vkResetCommandBuffer(cmd_, 0), "reset command buffer");
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     Check(vkBeginCommandBuffer(cmd_, &begin), "begin frame");
     frame_ = frame;
-    if (frame == Frame::Main && interval_ == Clock::time_point{}) interval_ = Clock::now();
+    if (frame == Frame::Main && !measuring_) { interval_ = Clock::now(); measuring_=true; }
 }
 
 void R36sHost::DiscardFrame() {
@@ -278,11 +341,30 @@ void R36sHost::DiscardFrame() {
 
 void R36sHost::Submit() {
     Check(vkEndCommandBuffer(cmd_), "end frame");
-    Check(vkResetFences(device_, 1, &fence_), "reset fence");
+    // The last render must retire before reusing color/depth. Display can
+    // continue reading its own slot while the next render is already in flight.
+    WaitFrameSubmission();
+    // Offscreen passes never read back pixels. Their fence is retired by
+    // WaitFrameSubmission above, independently of the display workers.
+    const bool main=frame_==Frame::Main;
+    const auto fence=main?outputs_[output_].fence:auxiliaryFence_;
+    if(main){
+        displayJobs_[output_].Wait();
+        if(pace60_ && !extraSlot_)displayJobs_[(output_+1u)%3u].Wait();
+    }
+    Check(vkResetFences(device_, 1, &fence), "reset fence");
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &cmd_;
-    Check(vkQueueSubmit(queue_, 1, &submit, fence_), "submit frame");
+    Check(vkQueueSubmit(queue_, 1, &submit, fence), "submit frame");
+    lastSubmitted_=slot_;lastFence_=fence;
+    if(main){
+        lastOutput_=output_;
+        if(++mainCount_==300){
+            if(std::getenv("PAL4_RGDS_QA"))std::fprintf(stderr,"RGDS offscreen per 300 frames: %u\n",auxiliaryCount_);
+            auxiliaryCount_=mainCount_=0;
+        }
+    }else ++auxiliaryCount_;
     pending_ = true;
     frame_ = Frame::Idle;
 }
@@ -297,7 +379,7 @@ void R36sHost::RecordReadback() {
     VkBufferImageCopy copy{};
     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     copy.imageExtent = {size.width, size.height, 1};
-    vkCmdCopyImageToBuffer(cmd_, image_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer_, 1, &copy);
+    vkCmdCopyImageToBuffer(cmd_, image_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, outputs_[output_].buffer, 1, &copy);
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
@@ -307,23 +389,67 @@ void R36sHost::RecordReadback() {
 void R36sHost::SubmitAndPresent() {
     if (frame_ != Frame::Main) throw std::logic_error("no active main frame");
     const auto start = Clock::now();
+    if(pace60_ && cpuStart_!=Clock::time_point{}){
+        const double elapsed=std::chrono::duration<double,std::milli>(start-cpuStart_).count();
+        if(elapsed>50.){cpuMs_=0;extraSlot_=false;}
+        else {
+            cpuMs_+=(elapsed-cpuMs_)/16.;
+            if(cpuMs_>14.6)extraSlot_=true;
+            if(cpuMs_<13.7)extraSlot_=false;
+        }
+    }
     RecordReadback();
     Submit();
-    WaitFrameSubmission();
-    if (!coherent_) InvalidateHostMemory(device_, readMemory_);
+    cpuStart_=Clock::now();
+    const char* async=std::getenv("PAL4_RGDS_ASYNC");
+    const auto ticket=submitted_;
+    auto job=[this,start,index=output_,ticket]{OrderedDisplay(start,index,ticket);};
+    if(async && *async=='1' && displayJobs_[output_].Submit(job)){++submitted_;return;}
+    ++submitted_;
+    job();
+}
+void R36sHost::CompleteDisplay(Clock::time_point start,std::uint32_t index) {
+    auto& slot=outputs_[index];
+    Check(vkWaitForFences(device_,1,&slot.fence,VK_TRUE,UINT64_MAX),"wait for display");
+
+    if (!slot.coherent) InvalidateHostMemory(device_, slot.memory);
     const auto ready = Clock::now();
-    pacer_.Wait();
+    if(pace60_ && display_->VSync()){
+        // The DRM event already paces this worker. Do not wait twice.
+        nextDisplay_=ready;
+    }else if(pace60_){
+        constexpr auto period=std::chrono::nanoseconds(16666667);
+        // Recover short wake-up jitter, never burst through missed deadlines.
+        if(ready>nextDisplay_+std::chrono::milliseconds(5))nextDisplay_=ready;
+        // Recover small misses gradually without presenting two frames back to back.
+        const auto target=std::max(nextDisplay_,previousPresent_+std::chrono::milliseconds(15));
+        if(ready<target)std::this_thread::sleep_until(target);
+        nextDisplay_+=period;
+    }else pacer_.Wait();
     const auto present = Clock::now();
-    display_->Present(pixels_, format_ == VK_FORMAT_R8G8B8A8_UNORM);
+    display_->Present(slot.pixels, format_ == VK_FORMAT_R8G8B8A8_UNORM);
     const auto end = Clock::now();
     submitTime_ += ready - start;
     displayTime_ += end - present;
+    if(previousPresent_!=Clock::time_point{}){
+        const double gap=std::chrono::duration<double,std::milli>(end-previousPresent_).count();
+        worst_=std::max(worst_,gap);
+        if(gap>1000./60.)++slowFrames_;
+        if(gap>18.)++over18_;
+        if(gap>20.)++over20_;
+        if(gap>25.)++lateFrames_;
+    }
+    previousPresent_=end;
     ++frames_;
     if (end - interval_ >= std::chrono::seconds(5)) {
         using Millis = std::chrono::duration<double, std::milli>;
         std::fprintf(stderr, "R36S Vulkan: %.2f fps (%u frames), submit+wait+readback %.2fms, display %.2fms\n",
             frames_ * 1000.0 / Millis(end - interval_).count(), frames_,
             Millis(submitTime_).count() / frames_, Millis(displayTime_).count() / frames_);
+        std::fprintf(stderr,"RGDS timing: over16.67=%u over25=%u worst=%.2fms\n",slowFrames_,lateFrames_,worst_);
+        std::fprintf(stderr,"RGDS jitter: over18=%u over20=%u\n",over18_,over20_);
+        over18_=over20_=0;
+        slowFrames_=lateFrames_=0;worst_=0.;
         interval_ = end;
         submitTime_ = displayTime_ = {};
         frames_ = 0;

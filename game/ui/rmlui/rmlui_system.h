@@ -54,6 +54,8 @@ public:
     virtual void SetWorldBackground(std::function<void(float)>) = 0;
     virtual RmlEquipmentPreviewState EquipmentPreview() const = 0;
     virtual RmlSystemObservation Observe() = 0;
+    // Also available before the toolbar is mounted (RG DS field shortcuts).
+    virtual bool Enabled(unsigned selector) const = 0;
     virtual bool ToolbarButtonEnabled(unsigned selector) const = 0;
     virtual std::array<float,2> ToolbarButtonCenter(unsigned selector) = 0;
     // Call only when the host can retire state 2 and perform a full saved-game load.

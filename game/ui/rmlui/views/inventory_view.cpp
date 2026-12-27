@@ -100,6 +100,7 @@ template<class View> class InventoryPage final:public View,public std::enable_sh
             if(image.starts_with("set:")&&split!=image.npos)
                 skin_[name]=portable::ResolveTutorialImage(assets_,image.substr(4,split-4),image.substr(split+7));
         }
+        std::vector<std::string> panelNames;
         std::function<void(const TiXmlElement*)> read_panels=[&](const TiXmlElement* e){
             for(;e;e=e->NextSiblingElement("Window")) {
                 const auto* type=e->Attribute("Type");const auto* name=e->Attribute("Name");
@@ -111,11 +112,12 @@ template<class View> class InventoryPage final:public View,public std::enable_sh
                     }
                 }
                 if(type&&name&&std::string_view(type).ends_with("FormatEditbox"))
-                    panels_[name]=portable::PrepareTextPanelPresentation(assets_,"layouts/"+std::string(profile_.layout)+".xml",name);
+                    panelNames.emplace_back(name);
                 read_panels(e->FirstChildElement("Window"));
             }
         };
         read_panels(xml.RootElement()->FirstChildElement("Window"));
+        panels_=portable::PrepareTextPanels(assets_,bytes,panelNames);
         if(std::string_view(profile_.page)=="equipment") {
             level_=portable::ReadBitmapFont(assets_,"fonts/level_font.font");
             equipped_=portable::ResolveTutorialImage(assets_,"gy0","equiped");

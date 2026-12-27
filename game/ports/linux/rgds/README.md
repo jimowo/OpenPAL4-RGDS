@@ -1,0 +1,53 @@
+# OpenPAL4 for RG DS
+
+适配 BananaOS 的 AArch64 版本。前台从 Ports 运行 OpenPAL4，使用 DSI-2 上屏 640×480。DSI-1 下屏显示独立地图和七键助手，进入交互界面时支持镜像触摸。启动器调用本机 Peel3DS 的 Vulkan 辅助脚本，运行时临时切换 Mali 驱动，退出时恢复 Panfrost。启动前会检查 GPU 占用和内核匹配。播放器使用 BananaOS 随附的 Bilinana 媒体库。
+
+## R37 七键助手
+
+自由探索时点击地图可切换区域图和近景图。右侧依次为队列、物品、装备、技能、锻冶、任务、系统。按钮按下时下沉，松开后触发，滑出取消。灰显与游戏系统栏采用同一判断，锻冶需要第四位成员的物品栏可用。按 R3 可切换到镜像鼠标操作。
+
+助手界面使用上游高清 UI 图标与字体。启动器从 openpal4/assistant.bin 加载图集，缺失时使用简易样式。设置 PAL4_RGDS_MAP=0 可恢复镜像，PAL4_RGDS_VSYNC=0 可关闭探索时的上屏垂直同步。
+
+## 文件和操作
+
+- 将 stage 下的 OpenPAL4.sh 和 openpal4 目录放到同一张卡的 roms/ports 下。
+- 把本人正版安装的 gamedata 目录放入 openpal4，保留内部目录层级。将上游高清界面包解压到 openpal4/ui，确认能看到 ui/manifest.json、ui/layouts 和 ui/fonts。
+- 方向键选菜单，A 确定，B 返回，左摇杆移动，右摇杆控制视角。自由探索时 Start 打开系统页面。内置手柄按机身键帽映射。
+- 按下右摇杆（R3）切换鼠标模式。黄色准星出现后用右摇杆移动，轻推慢移，推到底快速移动。A 左键，B 右键，按住 A 移动可拖动。L1 向上滚动，R1 向下滚动。再按一次 R3 并松开按键，让摇杆回中，恢复常规操作。
+- 镜像模式可以直接点下屏。单指按下、移动、抬起分别对应鼠标左键按下、拖动和释放。未实现多点手势。各界面实际支持的点击和滚动操作取决于原有鼠标逻辑。可在启动前设置 PAL4_RGDS_BOTTOM=0 关闭下屏镜像和触摸。
+- 正式存档位于 openpal4/user/pal4/save，日志位于 openpal4/logs。更新前保留 user 目录。测试用的 qa 目录与正式存档分开。
+- 请通过系统的 Ports 菜单启动。直接从 SSH 运行时，菜单可能仍持有 DRM master，无法上屏。调试时设置 PAL4_R36S_HEADLESS=1 可离屏运行。
+- 默认关闭阴影和多重采样，保留场景静态缓存。对内存敏感的关卡可以设置 PAL4_LOW_MEMORY=1，代价是降低纹理分辨率并禁用部分缓存。
+- 本机扬声器采用独立的 ALSA 混音配置，让 SDL_mixer、OpenAL 和影片音频共享输出。其他音频路由沿用系统配置。不会修改系统音量或覆盖全局 ALSA 配置。
+
+## Windows 构建
+
+工作目录包含 OpenPAL4 源码目录，上一级放置 rgds-sdk，内含 Zig 0.13、CMake、Ninja 和 ARM64 SDL2、DRM、Vulkan 开发文件。使用 Python 3.12 以上和 PowerShell 7，从工作目录执行以下命令。
+
+```powershell
+git clone https://github.com/jimowo/OpenPAL4-RGDS.git OpenPAL4
+python -B OpenPAL4/game/ports/linux/rgds/prepare.py
+pwsh -File OpenPAL4/game/ports/linux/rgds/build.ps1 -Fresh
+python -m pip install Pillow numpy
+python OpenPAL4/game/ports/linux/rgds/panel_skin.py
+```
+
+prepare.py 下载交叉链接所需的开发库、主机着色器工具和上游高清界面包，校验后的界面位于 deps/hd-ui-1.0.0。构建时通过 CMake 获取固定版本 SDL2_mixer 2.8.1 并静态启用 minimp3。程序和着色器输出到 stage，游戏数据和 UI 单独放置。增量构建可省略 -Fresh。
+
+构建需要外部 rgds-sdk。目录应包含 ziglang/zig.exe、tools/bin/ninja.exe、tools/cmake/data/bin/cmake.exe 和 sysroot 下的 include、lib。SDK 和游戏资源未随仓库发布。生成的 stage/openpal4/pal4-linux-vulkan 与 stage/OpenPAL4.sh 配套。更新旧版 pal4-fast 时，将新程序改名为 pal4-fast 并一并复制 assistant.bin，保留原启动器与 user 目录。
+
+## 数据校验
+
+```powershell
+python OpenPAL4/game/ports/linux/rgds/manifest.py "D:\SteamLibrary\steamapps\common\Chinese Paladin 4" data.sha256
+```
+
+把 data.sha256 复制到掌机的 openpal4 下，从该目录执行 sha256sum -c data.sha256。文件名和内容以本人的安装为准。请勿将原版游戏文件、个人存档或测试日志提交到源码仓库。
+
+## RG DS 性能设置
+
+默认开启性能档，探索目标为 60 FPS，读档、进洞及转场可能有停顿，帧率上限仍可在游戏设置中选择。保留 640×480 双屏显示，缩短密集场景中部分带透明纹理物件的显示距离，并对静态镂空材质采用单次绘制。远处枝叶可能随靠近才出现，半透明边缘会变硬。已有游戏内远景选项优先。
+
+在 OpenPAL4.sh 的性能档判断行前加入 export PAL4_RGDS_PERFORMANCE=0 可关闭这两项画质取舍。若曾在游戏设置中保存简化远景，也需在游戏内关闭。可单独设 PAL4_RGDS_CUTOUT=0 恢复两次绘制，或将 PAL4_RGDS_FOLIAGE 从 32 调高到 100 延长显示距离。
+
+异步显示默认开启，游戏逻辑运行期间等待 GPU 并读回上一帧。设 PAL4_RGDS_ASYNC=0 可切回同步显示。可用 PAL4_VULKAN_DFF_CULL_WORKER=1 恢复后台场景剔除。

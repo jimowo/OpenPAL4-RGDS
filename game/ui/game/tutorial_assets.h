@@ -26,6 +26,8 @@ struct TutorialPresentation {
     std::string layout;
 };
 TutorialPresentation PrepareTextPanelPresentation(DialogAssets&,std::string_view layout,std::string_view control);
+std::map<std::string,TutorialPresentation> PrepareTextPanels(DialogAssets&,
+    const std::vector<std::uint8_t>& layout,const std::vector<std::string>& controls);
 // Original layout and imagesets are read directly from user ui.cpk by UiReader.
 UiImage ResolveTutorialImage(DialogAssets&,std::string_view set,std::string_view name);
 std::vector<std::uint8_t> ReadTutorialFont(DialogAssets&,std::string_view name);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <span>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -359,7 +360,7 @@ public:
     // IDA 0x646b10.
     [[nodiscard]] static int EmitTankParticles(
         ParticleVisualState& state, double delta,
-        IParticleEmissionRuntime& runtime);
+        IParticleEmissionRuntime& runtime, std::span<const std::uint32_t> free_slots={});
     // IDA 0x646ec0.
     [[nodiscard]] static int EmitCollectionParticles(
         ParticleVisualState& state, double delta,
@@ -396,7 +397,7 @@ public:
 private:
     [[nodiscard]] static bool EmitParticles(
         ParticleVisualState& state, double delta,
-        IParticleEmissionRuntime& runtime);
+        IParticleEmissionRuntime& runtime, std::span<const std::uint32_t> free_slots={});
     static void AppendParticle(ParticleVisualState& state,
                                std::uint32_t item,
                                IParticleEmissionRuntime& runtime);

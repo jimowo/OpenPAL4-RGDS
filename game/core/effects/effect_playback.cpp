@@ -1,3 +1,6 @@
+#ifdef PAL4_RGDS_PARTICLES
+#include "particle_jobs.h"
+#endif
 #include "core/base/frame_profile.h"
 #include "core/effects/effect_playback.h"
 #include "core/effects/effect_handle.h"
@@ -330,14 +333,23 @@ void EffectPlayback::UnbindFinishListener(const void* owner) noexcept{
 }
 void EffectPlayback::Advance(float dt){
     profile::Scope timing("effects.advance");
+#ifdef PAL4_RGDS_PARTICLES
+    ParticleJobs::Sync();
+#endif
     Require(std::isfinite(dt)&&dt>=0,"invalid effect playback delta");auto& s=*impl_;
     {profile::Scope phase("effects.active");EffectSystem::UpdateActiveEffects(s.group,dt,s);}
     {profile::Scope phase("effects.timers");Impl::Secondary secondary(s);EffectSystem::UpdateSecondaryTimers(s.group,dt,secondary);}
     {profile::Scope phase("effects.objects");
+#ifdef PAL4_RGDS_PARTICLES
+        ParticleJobs jobs;
+#endif
         for(auto& slot:s.slots)if(slot.dialog && slot.status!=Impl::Status::Cached){
             if(s.scene_camera)slot.dialog->SetSceneCamera(*s.scene_camera);
             try{slot.dialog->AdvanceObjects(dt);}catch(const std::exception& e){throw std::runtime_error("effect "+slot.name+" objects: "+e.what());}
         }
+#ifdef PAL4_RGDS_PARTICLES
+        jobs.Flush();
+#endif
     }
 }
 void EffectPlayback::Clear(){auto& s=*impl_;while(!s.active.empty()){Handle h{s.active.begin()->first,s.group};EffectHandle::Release(h,true,s);}for(const auto& [e,time]:s.pending){(void)time;s.Get(e).dialog->Reset();}s.pending.clear();s.slots.clear();}

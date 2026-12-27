@@ -8,11 +8,13 @@
 #include <vector>
 
 namespace pal4::portable {
+struct OriginalDatabaseCatalogs;
 
 // Copies CombatFormulaConfig from Pal4db.db through the portable typed-table
 // reader and shared 32-key GameDataDatabaseHeader loader.
 class CombatFormulaCatalog final {
 public:
+    [[nodiscard]] static CombatFormulaCatalog FromCatalogs(const OriginalDatabaseCatalogs& database);
     [[nodiscard]] static CombatFormulaCatalog ReadFromGameData(
         const std::filesystem::path& game_data);
     [[nodiscard]] static CombatFormulaCatalog ReadDatabase(

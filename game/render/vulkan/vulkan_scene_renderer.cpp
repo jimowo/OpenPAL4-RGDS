@@ -10,6 +10,7 @@
 #endif
 #include "vulkan_dff_merge_stats.h"
 #include "atomic_submission.h"
+#include "skin_draw_run.h"
 #include "bsp_sector_visibility.h"
 #include "environment_shells.h"
 #include "native_dff_frustum.h"
@@ -30,6 +31,7 @@
 #include <rw.h>
 
 #include <algorithm>
+#include <map>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -104,7 +106,7 @@ struct NativeAtomic {
     rw::Atomic* atomic{};
     std::vector<std::size_t> drawIndices;
     std::vector<rw::TexCoords> baseUv;
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
     // Stable identity per actual Atomic/mesh, even for shared geometries.
     std::vector<std::unique_ptr<std::uint8_t>> cacheKeys;
 #endif
@@ -115,7 +117,7 @@ struct NativeAtomic {
     mutable DffMatrix boundsMatrix{};
     mutable DffWorldBox worldBox{};
     mutable std::uint8_t lastRejectPlane{6};
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
     std::vector<rw::TexCoords> baseLightUv;
     bool identityUvSafe{},identityLightUvSafe{};
 #endif
@@ -126,6 +128,9 @@ struct SceneResources {
     std::shared_ptr<const BspWorldSource> bsp;
     std::shared_ptr<void> staticLease=std::make_shared<int>(0);
     std::vector<RwOwner<rw::Texture>> textures;
+#ifdef PAL4_RGDS_STATIC_MESH
+    std::size_t warmIndex{},worldFrames{};
+#endif
     std::vector<std::vector<Batch>> draws;
     std::vector<std::unique_ptr<MergedBspRun>> merged;
     std::vector<rw::RGBA> colors;
@@ -137,6 +142,96 @@ struct SceneResources {
     std::array<float,4> lightScale{1,1,1,1};
     pal4::graphics::native_dff::Owner<rw::Clump> nativeClump;
     std::vector<NativeAtomic> native;
+#ifdef PAL4_RGDS_STATIC_MESH
+    // Only private world clumps with rigid geometry and default callbacks.
+    // This index is owned by the clump, so a scene rebuild discards it.
+    struct Bound {
+        std::array<double,3> center,half;
+        double limit;
+        bool Reject(const DffValidatedFrustum& f,const std::array<double,3>& eye)const{
+            double d2=0.;
+            for(int i=0;i<3;++i){double x=center[i]-eye[i];d2+=x*x;}
+            if(d2>limit)return true;
+            for(const auto& p:f.planes){
+                double d=-p.distance;
+                for(int i=0;i<3;++i)d+=p.normal[i]*center[i];
+                if(d<=0)continue;
+                double r=0.;
+                for(int i=0;i<3;++i)r+=std::abs(p.normal[i])*half[i];
+                if(d>r+1.e-4*(1.+d+r))return true;
+            }
+            return false;
+        }
+    };
+    std::vector<Bound> broad;
+    bool indexed{};
+    struct Block {
+        Bound box;
+        std::size_t first,last;
+    };
+    std::vector<Block> blocks;
+    std::vector<std::size_t> order;
+    std::vector<unsigned char> rejected;
+    void Partition(std::size_t first,std::size_t last){
+        if(first==last)return;
+        auto lo=broad[order[first]].center,hi=lo;
+        double limit=0;
+        for(auto k=first;k<last;++k){
+            const auto& b=broad[order[k]];
+            limit=std::max(limit,b.limit);
+            for(int j=0;j<3;++j){
+                lo[j]=std::min(lo[j],b.center[j]-b.half[j]);
+                hi[j]=std::max(hi[j],b.center[j]+b.half[j]);
+            }
+        }
+        if(last-first>16){
+            int axis=0;
+            for(int j=1;j<3;++j)if(hi[j]-lo[j]>hi[axis]-lo[axis])axis=j;
+            auto mid=first+(last-first)/2;
+            std::nth_element(order.begin()+first,order.begin()+mid,order.begin()+last,
+                [&](auto a,auto b){return broad[a].center[axis]<broad[b].center[axis];});
+            Partition(first,mid);Partition(mid,last);
+            return;
+        }
+        Bound box{};
+        double radius2=0;
+        for(int j=0;j<3;++j){
+            box.center[j]=(hi[j]+lo[j])*.5;
+            box.half[j]=(hi[j]-lo[j])*.5+1.e-8*(1.+std::abs(lo[j])+std::abs(hi[j]));
+            radius2+=box.half[j]*box.half[j];
+        }
+        // The farthest member may be nearer to the eye by one block radius.
+        const double reach=std::sqrt(limit)+std::sqrt(radius2);
+        box.limit=reach*reach;
+        blocks.push_back({box,first,last});
+    }
+    void CullBlocks(const DffValidatedFrustum& f,const std::array<double,3>& eye){
+        if(order.empty()){
+            rejected.resize(broad.size());
+            for(std::size_t i=0;i<broad.size();++i)order.push_back(i);
+            // Keep unbounded objects out of distance-limited blocks.
+            const auto mid=std::partition(order.begin(),order.end(),
+                [&](auto i){return std::isfinite(broad[i].limit);})-order.begin();
+            Partition(0,mid);Partition(mid,order.size());
+        }
+        // Only visibility is computed out of order. Draws and alpha queues
+        // retain the original traversal order.
+        std::fill(rejected.begin(),rejected.end(),1);
+        for(const auto& block:blocks){
+            if(block.box.Reject(f,eye))continue;
+            for(auto k=block.first;k<block.last;++k){
+                const auto id=order[k];
+                rejected[id]=broad[id].Reject(f,eye);
+            }
+        }
+        static const bool verify=std::getenv("PAL4_RGDS_VERIFY_BLOCKS")!=nullptr;
+        if(verify)for(std::size_t i=0;i<broad.size();++i)
+            if(bool(rejected[i])!=broad[i].Reject(f,eye))throw std::logic_error("RG DS block visibility mismatch");
+    }
+    struct Cluster {std::vector<std::size_t> members; Batch batch;};
+    std::vector<Cluster> clusters;
+    std::vector<DffWorldBox> bspBoxes;
+#endif
     std::shared_ptr<const ClumpDistanceSource> distance;
 
     DrawAppearance DefaultAppearance(std::size_t index) const {
@@ -190,13 +285,13 @@ void BuildNativeDff(SceneResources& resources, const Scene& scene) {
             if (draw == original.draws.end())
                 throw std::invalid_argument("Vulkan environment DFF mesh appearance is unbound");
             node.drawIndices.push_back(std::size_t(draw - original.draws.begin()));
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
             node.cacheKeys.push_back(std::make_unique<std::uint8_t>(0));
 #endif
         }
         if (geometry->numTexCoordSets && geometry->texCoords[0])
             node.baseUv.assign(geometry->texCoords[0], geometry->texCoords[0] + geometry->numVertices);
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
         if(geometry->numTexCoordSets>1 && geometry->texCoords[1])
             node.baseLightUv.assign(geometry->texCoords[1],geometry->texCoords[1]+geometry->numVertices);
         node.identityUvSafe=IdentityUvBitsSafe(std::span<const rw::TexCoords>(node.baseUv));
@@ -234,7 +329,18 @@ bool DffCulled(const NativeAtomic& node,const DffValidatedFrustum& frustum) {
     return frustum.valid && RefreshBounds(node) &&
         DffOutsideFrustum(node.worldBox,node.boundsMatrix,frustum,&node.lastRejectPlane);
 }
-bool DffCulled(const NativeAtomic& node) {return DffCulled(node,CurrentDffFrustum());}
+bool DffCulled(const NativeAtomic& node) {
+#ifdef PAL4_RGDS_STATIC_MESH
+    // The queued range has one camera. Always refresh each live transform.
+    if(const auto scope=ScopedSceneRasterState::Current()){
+        static thread_local std::uint64_t last{};
+        static thread_local DffValidatedFrustum frustum{std::array<DffFrustumPlane,6>{}};
+        if(scope!=last){frustum=CurrentDffFrustum();last=scope;}
+        return DffCulled(node,frustum);
+    }
+#endif
+    return DffCulled(node,CurrentDffFrustum());
+}
 #ifdef __SWITCH__
 struct DffMergeKey {
     const rw::Texture* diffuse{};const rw::Texture* lightmap{};
@@ -286,14 +392,16 @@ void RenderNativeMesh(const NativeAtomic& node, std::size_t meshIndex, const Dra
     if(lightmap && (geometry.numTexCoordSets<2 || !geometry.texCoords[1]))
         throw std::logic_error("Vulkan lightmapped DFF lacks its second UV set");
     bool skipUv0=false,skipUv1=false;
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
     const bool cacheable=!appearance.preserve_native_uv && appearance.uv[0]==kIdentityUv && appearance.uv[1]==kIdentityUv && !rw::Skin::get(&geometry);
     if(cacheable && rw::MatFX::getEffects(mesh.material)==rw::MatFX::NOTHING){
         skipUv0=IdentityUvUnchanged(std::span<const rw::TexCoords>(node.baseUv),geometry.texCoords[0],node.identityUvSafe);
         skipUv1=lightmap && IdentityUvUnchanged(std::span<const rw::TexCoords>(node.baseLightUv),geometry.texCoords[1],node.identityLightUvSafe);
     }
     const bool cacheStatic=cacheable && skipUv0 && (!lightmap || skipUv1) &&
-#ifdef __ANDROID__
+#if defined(PAL4_RGDS_STATIC_MESH)
+       (node.drawIndices.size()==1 || (node.drawIndices.size()<=64 && node.drawIndices.size()*std::size_t(geometry.numVertices)<=65536)) &&
+#elif defined(__ANDROID__)
        // Each cached BinMesh currently owns a vertex copy. Avoid multiplying
        // the memory footprint of large, multi-material scenery.
        (node.drawIndices.size()==1 || (node.drawIndices.size()<=4 && geometry.numVertices<=1024)) &&
@@ -320,7 +428,7 @@ void RenderNativeMesh(const NativeAtomic& node, std::size_t meshIndex, const Dra
     auto color = Color(appearance.color.data());
     if (appearance.modulate_material == false) color = {255,255,255,255};
     std::vector<rw::uint32> counts;
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
     const bool singleMesh=node.drawIndices.size()==1;
     const auto singleCount=singleMesh?meshes[0].numIndices:rw::uint32{};
     if(!singleMesh)
@@ -337,11 +445,11 @@ void RenderNativeMesh(const NativeAtomic& node, std::size_t meshIndex, const Dra
         rw::TexCoords* uv;
         const std::vector<rw::TexCoords>& baseUv;
         bool restoreUv;
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
         bool singleMesh;rw::uint32 singleCount;
 #endif
         ~RestoreMesh() {
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
             if(singleMesh)meshes[0].numIndices=singleCount;
 #endif
             for (std::size_t i = 0; i < counts.size(); ++i) meshes[i].numIndices = counts[i];
@@ -349,7 +457,7 @@ void RenderNativeMesh(const NativeAtomic& node, std::size_t meshIndex, const Dra
             if (restoreUv && !baseUv.empty()) std::copy(baseUv.begin(), baseUv.end(), uv);
         }
     } restore{meshes, counts, *mesh.material, mesh.material->color, geometry.texCoords[0], node.baseUv, !skipUv0
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
         ,singleMesh,singleCount
 #endif
     };
@@ -365,7 +473,7 @@ void RenderNativeMesh(const NativeAtomic& node, std::size_t meshIndex, const Dra
                 uv[1] * source.u + uv[3] * source.v + uv[5]};
         }
     ScopedAtomicLightmap light(lightmap,lightScale,alphaCutoff,blend?1:0,static_cast<int>(culling),sky,!appearance.preserve_native_uv);
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
     ScopedStaticAtomic cache(cacheStatic?std::weak_ptr<void>(staticLease):std::weak_ptr<void>{},node.cacheKeys.at(meshIndex).get(),meshIndex);
 #else
     (void)staticLease;
@@ -416,7 +524,7 @@ Batch BuildBatch(const Scene& scene, const Draw& draw, std::uint32_t offset, std
 }
 
 void DrawBspAtomic(SceneResources& resources,Batch& batch,bool cacheable){
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
     // These are generated single-material batches. Preserve the regular RW
     // path for alternate pipelines, custom callbacks and animated UVs.
     if(cacheable && batch.atomic->renderCB==rw::Atomic::defaultRenderCB && rw::engine &&
@@ -541,6 +649,24 @@ public:
                 }
                 pending->worldDrawCenters.push_back(center);
             }
+#ifdef PAL4_RGDS_STATIC_MESH
+            if(scene.bsp_source && !scene.dff_source){
+                DffWorldBox box{};
+                if(draw.count){
+                    for(unsigned axis=0;axis<3;++axis){
+                        double lo=first->position[axis],hi=lo;
+                        for(auto it=first+1;it!=first+draw.count;++it){
+                            double x=it->position[axis];
+                            lo=std::min(lo,x);hi=std::max(hi,x);
+                        }
+                        box.world[axis]=(hi+lo)*.5;
+                        box.extent[axis]=(hi-lo)*.5;
+                    }
+                    box.valid=box.unitAxes=true;
+                }
+                pending->bspBoxes.push_back(box);
+            }
+#endif
             pending->stats.triangles += draw.count / 3;
             pending->stats.lightmap_draws += draw.lightmap>=0;
             if (scene.dff_source) continue;
@@ -559,6 +685,33 @@ public:
         if(!LowMemoryMode() && scene.bsp_source && !scene.dff_source && ClaimBspDraws(*scene.bsp_source,scene.draws.size(),mergedClaims)){
             // Sector boundaries need not split a run. Keep source draw order
             // and check every draw's visibility and appearance at submission.
+#ifdef PAL4_RGDS_STATIC_MESH
+            // Combine nearby opaque sectors sharing texture, lightmap and tint.
+            // Partial visibility falls back to the original draws.
+            using Key=std::tuple<int,int,std::array<float,4>>;
+            std::map<Key,std::vector<std::size_t>> groups;
+            for(std::size_t i=0;i<scene.draws.size();++i){
+                auto& d=scene.draws[i];
+                if(mergedClaims[i] && !pending->alpha[i] && d.count && d.count<=8192 && d.count%3==0)
+                    groups[{d.diffuse,d.lightmap,{d.color[0],d.color[1],d.color[2],d.color[3]}}].push_back(i);
+            }
+            for(const auto& [key,ids]:groups){
+                for(std::size_t k=0;k+1<ids.size();k+=4){
+                    std::vector<Draw> parts;
+                    SceneResources::Cluster cluster;
+                    std::uint32_t n=0;
+                    for(auto j=k;j<std::min(k+4,ids.size());++j){
+                        cluster.members.push_back(ids[j]);
+                        parts.push_back(scene.draws[ids[j]]);
+                        n+=parts.back().count;
+                    }
+                    const auto& base=parts.front();
+                    auto* tex=base.diffuse<0?nullptr:pending->textures[base.diffuse].get();
+                    cluster.batch=BuildBatch(scene,base,0,n,diffuseUv,tex,parts);
+                    pending->clusters.push_back(std::move(cluster));
+                }
+            }
+#else
             pending->merged.resize(scene.draws.size());
             for(std::size_t first=0;first<scene.draws.size();){
                 const auto& base=scene.draws[first];
@@ -585,6 +738,7 @@ public:
                 }
                 first=next;
             }
+#endif
         }
         if (scene.dff_source) {
             pending->shellFaces=EnvironmentShellFaces(scene,pending->alpha);
@@ -664,7 +818,29 @@ public:
             const auto& cullInput=cullCache_;
             const auto& cullMatrices=cullCacheMatrices_;
             const auto* driver=rw::engine?rw::engine->driver[rw::PLATFORM_VULKAN]:nullptr;
-            const bool synchronousState=cullEnvironment && !options.submission_observer &&
+#ifdef PAL4_RGDS_STATIC_MESH
+            auto& index=resources_->broad;
+            const bool eligible=detailEye && cullEnvironment && !workerEnabled && frustum.reorderSafe;
+            if(eligible && !resources_->indexed && driver){
+                resources_->indexed=true;
+                for(const auto& node:resources_->native){
+                    if(!node.atomic || node.atomic->renderCB!=rw::Atomic::defaultRenderCB ||
+                       node.atomic->getPipeline()!=driver->defaultPipeline ||
+                       !RefreshBounds(node) || !node.worldBox.reorderSafe){index.clear();break;}
+                    SceneResources::Bound item{node.worldBox.world,{},INFINITY};
+                    for(int i=0;i<3;++i)for(int j=0;j<3;++j)
+                        item.half[i]+=std::abs(node.boundsMatrix[j][i])*node.worldBox.extent[j];
+                    if(node.maskedDetail)item.limit=DetailLimitSquared(node.worldBox,node.boundsMatrix);
+                    index.push_back(item);
+                }
+            }
+            const bool accelerated=eligible && !index.empty();
+            if(accelerated)resources_->CullBlocks(frustum,*detailEye);
+            const bool synchronousState=accelerated ||
+#else
+            const bool synchronousState=
+#endif
+                cullEnvironment && !options.submission_observer &&
                 (!options.atomic_appearance || options.atomic_appearance_read_only) && driver &&
                 std::all_of(resources_->native.begin(),resources_->native.end(),[driver](const auto& node){
                     return !node.atomic || (node.atomic->renderCB==rw::Atomic::defaultRenderCB &&
@@ -678,6 +854,12 @@ public:
             DffMergeProbe mergeProbe(profile::active && synchronousState && !options.sky);
 #endif
             for (std::size_t atomic = 0; atomic < resources_->native.size(); ++atomic) {
+#ifdef PAL4_RGDS_STATIC_MESH
+                if(accelerated && resources_->rejected[atomic]){
+                    ++dffCullStats.tested;++dffCullStats.culled;
+                    continue;
+                }
+#endif
                 const auto& node = resources_->native[atomic];
                 if (!node.atomic) {
 #ifdef __SWITCH__
@@ -744,7 +926,7 @@ public:
                     mergeProbe.Observe(node,mesh,current,resources_->lightmaps[index],resources_->alpha[index],
                                        resources_->blendSources[index],options.alpha_cutoff,meshCulling);
 #endif
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
                     if(current.visible && !(options.alpha_queue && (resources_->alpha[index] || current.color[3]<1.f) && current.sort_distance)) {
                         // The checked synchronous range keeps the same camera
                         // and transforms. External callbacks still recheck.
@@ -758,7 +940,7 @@ public:
                     }
 #endif
                     if (current.visible)
-                        Submit(index, atomic, current, options, [resources = resources_, atomic, mesh, index, current, cutoff = options.alpha_cutoff,meshCulling,sky = options.sky,cullEnvironment] {
+                        Submit(index, atomic, current, options, synchronousState, [resources = resources_, atomic, mesh, index, current, cutoff = options.alpha_cutoff,meshCulling,sky = options.sky,cullEnvironment] {
                             RenderNativeMesh(resources->native[atomic], mesh, current,resources->lightmaps[index],resources->lightScale,cutoff,
                                 resources->blendSources[index] || current.color[3]<1.f,meshCulling,sky,resources->staticLease);
                         }, [resources = resources_, atomic, cullEnvironment, sky = options.sky] {
@@ -785,7 +967,42 @@ public:
         const bool opaqueDrawsSynchronous=!options.alpha_queue || options.world_alpha_sort_eye.has_value();
         ScopedSceneRasterState rasterState(bool(resources_->bsp) && !options.submission_observer &&
             !options.atomic_appearance && opaqueDrawsSynchronous);
+#ifdef PAL4_RGDS_STATIC_MESH
+        std::vector<std::uint8_t> filtered;
+        if(!visibleDraws.empty() && resources_->bspBoxes.size()==count && !options.sky &&
+           !options.submission_observer && !options.atomic_appearance){
+            const auto f=CurrentDffFrustum();
+            if(f.valid && f.reorderSafe){
+                filtered.assign(visibleDraws.begin(),visibleDraws.end());
+                for(std::size_t i=0;i<count;++i)
+                    if(filtered[i] && DffOutsideFrustum(resources_->bspBoxes[i],{},f))filtered[i]=0;
+                visibleDraws=filtered;
+            }
+        }
+        std::vector<unsigned char> clustered;
+        if(!resources_->clusters.empty() && !options.submission_observer && !options.atomic_appearance &&
+           opaqueDrawsSynchronous && !options.sky){
+            clustered.resize(count);
+            for(auto& c:resources_->clusters){
+                auto first=c.members.front();
+                auto cur=appearance.empty()?resources_->DefaultAppearance(first):appearance[first];
+                if(!cur.visible || cur.color[3]<1.f || cur.uv[0]!=kIdentityUv || cur.uv[1]!=kIdentityUv)continue;
+                bool visible=true;
+                for(auto i:c.members){
+                    if((!visibleDraws.empty() && !visibleDraws[i]) || (!appearance.empty() &&
+                       (!appearance[i].visible || appearance[i].color!=cur.color || appearance[i].uv!=cur.uv ||
+                        appearance[i].modulate_material!=cur.modulate_material))){visible=false;break;}
+                }
+                if(!visible)continue;
+                DrawMergedBsp(*resources_,first,cur,c.batch,options.alpha_cutoff,worldCulling,false);
+                for(auto i:c.members)clustered[i]=1;
+            }
+        }
+#endif
         for (std::size_t index = 0; index < count; ++index) {
+#ifdef PAL4_RGDS_STATIC_MESH
+            if(!clustered.empty() && clustered[index])continue;
+#endif
             if ((!visibleDraws.empty() && !visibleDraws[index]) || resources_->draws[index].empty()) continue;
             DrawAppearance current=appearance.empty()?resources_->DefaultAppearance(index):appearance[index];
             if (options.atomic_appearance) {
@@ -816,9 +1033,19 @@ public:
                 options.alpha_queue->Enqueue(*current.sort_distance,
                     [resources = resources_, index, current, observer = options.submission_observer, cutoff = options.alpha_cutoff,culling = worldCulling,sky = options.sky] {
                         DrawBatches(*resources, index, current, observer,cutoff,culling,sky);
-                    });
+                    }
+#ifdef PAL4_RGDS_STATIC_MESH
+                    ,resources_->bsp && !options.submission_observer ? DrawSkinRun : nullptr
+#endif
+                    );
             } else DrawBatches(*resources_, index, current, options.submission_observer,options.alpha_cutoff,worldCulling,options.sky);
         }
+#ifdef PAL4_RGDS_STATIC_MESH
+        // Spread unseen BSP material uploads over the first few seconds.
+        if(resources_->bsp && submission_ && ++resources_->worldFrames>16 &&
+           resources_->warmIndex<resources_->textures.size())
+            submission_->WarmSceneTexture(resources_->textures[resources_->warmIndex++].get());
+#endif
     }
 
     bool ReducedDetail()const noexcept{return submission_ && submission_->ReduceDistantDetail();}
@@ -877,8 +1104,11 @@ private:
         const auto& eye=*options.world_alpha_sort_eye;
         current.sort_distance=OriginalGeometryQueueDistance(center.data(),eye.data());
     }
+    // Keep both callbacks inline in the queued closure. Only the final
+    // command requires type erasure and storage in the alpha queue.
+    template<class Draw,class Visible>
     void Submit(std::size_t index, std::size_t atomic, const DrawAppearance& appearance,
-                const SceneRenderOptions& options, std::function<void()> render, std::function<bool()> visible) {
+                const SceneRenderOptions& options, bool synchronousState, Draw render, Visible visible) {
         const auto distance = appearance.sort_distance.value_or(0.f);
         auto observed = [render = std::move(render), visible = std::move(visible), observer = options.submission_observer, atomic, distance] {
             if (!visible()) return;
@@ -887,7 +1117,18 @@ private:
         };
         if (options.alpha_queue && (resources_->alpha[index] || appearance.color[3] < 1.f) && appearance.sort_distance) {
             if (options.submission_observer) options.submission_observer({SceneSubmissionStage::queued, atomic, distance});
-            options.alpha_queue->Enqueue(distance, std::move(observed));
+            SceneRenderQueue::RunScope scope=nullptr;
+#ifdef PAL4_RGDS_STATIC_MESH
+            // Preserve alpha order. Only reuse bindings across consecutive
+            // default-pipeline draws without external submission callbacks.
+            if(synchronousState)scope=[](const std::function<void()>& issue){
+                ScopedSceneRasterState state(true);
+                issue();
+            };
+#else
+            (void)synchronousState;
+#endif
+            options.alpha_queue->Enqueue(distance, std::move(observed),scope);
         } else observed();
     }
     AtomicSubmission* submission_{};

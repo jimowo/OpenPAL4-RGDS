@@ -31,7 +31,7 @@ ChapterCombatFactoryCore::ChapterCombatFactoryCore(portable::ChapterHost& h,port
     :host(h),backend(b),window(w),
      skill_context(context ? std::move(context) : std::make_shared<ChapterCombatSkillContext>(h,seed)),
      database(skill_context->database),combat(skill_context->combat),
-     formulas(portable::CombatFormulaCatalog::ReadFromGameData(h.game_data)),
+     formulas(portable::CombatFormulaCatalog::FromCatalogs(database)),
      random(h.game_random),skills(skill_context->skills),timers(system),stats(system,combat,router),player_events(router),
      camera(Camera(h)),scheduling(system,skills,[&h]{
          if(!h.global_game || !h.global_settings || !h.global_snapshot)

@@ -1888,7 +1888,7 @@ const ActorRuntimeState& SceneObjects::GraphicsState(std::size_t index)const{
     Require(impl_->graphics_suspended&&impl_->objects.at(index).graphics_state.has_value(),"scene object has no suspended graphics checkpoint");
     return *impl_->objects[index].graphics_state;
 }
-std::span<const SceneObjectState> SceneObjects::States() const{for(std::size_t i=0;i<impl_->states.size();++i)impl_->PublishMachine(i);return impl_->states;}
+std::span<const SceneObjectState> SceneObjects::States() const{for(auto i:impl_->machine_order)impl_->PublishMachine(i);return impl_->states;}
 std::vector<MinimapObject> SceneObjects::DiscoveryObjects()const{
     auto& s=*impl_;std::vector<MinimapObject> result;result.reserve(s.states.size());
     for(std::size_t i=0;i<s.states.size();++i){

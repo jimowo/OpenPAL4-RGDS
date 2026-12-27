@@ -21,7 +21,12 @@ void RmlVulkanHost::SetLogicalSize(int width,int height){SetRmlVulkanLogicalSize
 void RmlVulkanHost::Draw(const std::function<void()>& draw){
     if(!draw)throw std::invalid_argument("Vulkan UI draw callback missing");const auto e=impl_->host.extent();
     if(!e.width||!e.height)throw std::logic_error("Vulkan UI viewport is empty");
-    Context().SetDimensions({impl_->logicalWidth?impl_->logicalWidth:static_cast<int>(e.width),impl_->logicalHeight?impl_->logicalHeight:static_cast<int>(e.height)});draw();
+    Context().SetDimensions({impl_->logicalWidth?impl_->logicalWidth:static_cast<int>(e.width),impl_->logicalHeight?impl_->logicalHeight:static_cast<int>(e.height)});
+#ifdef PAL4_RGDS_STATIC_MESH
+    DrawRmlGroup(*impl_->renderer,draw);
+#else
+    draw();
+#endif
 }
 void RmlVulkanHost::DrawVideoFrame(std::span<const std::uint8_t> rgba,int width,int height,bool preserveAspect){
     if(width<=0||height<=0||rgba.size()!=std::size_t(width)*height*4)throw std::invalid_argument("invalid Vulkan video frame");

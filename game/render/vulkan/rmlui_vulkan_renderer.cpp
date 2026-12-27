@@ -1,3 +1,5 @@
+#include <chrono>
+#include <cstdio>
 #include "rmlui_vulkan_renderer.h"
 #include "atomic_raster.h"
 #include "ui/rmlui/host/texture_source.h"
@@ -20,9 +22,54 @@ class Renderer final : public Rml::RenderInterface {
     Rml::Matrix4f transform_=Rml::Matrix4f::Identity();VkRect2D clip_{};
     bool transformed_{},scissor_{},empty_{};std::uint64_t frame_{};
     int logicalWidth_{},logicalHeight_{};
+#ifdef PAL4_RGDS_STATIC_MESH
+    AtomicMesh pending_;
+    bool grouping_{};
+    void Clear(){
+        pending_.vertices.clear();pending_.indices.clear();pending_.batches.clear();
+    }
+    void Flush(){
+        if(pending_.indices.empty())return;
+        struct Reset {Renderer& owner; ~Reset(){owner.Clear();}} reset{*this};
+        raster_.Draw(pending_,{1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1},scissor_?&clip_:nullptr);
+    }
+public:
+    void Group(const std::function<void()>& draw){
+        if(grouping_){Flush();draw();Flush();return;}
+        grouping_=true;
+        try{draw();Flush();}catch(...){Clear();grouping_=false;throw;}
+        grouping_=false;
+    }
+#endif
 public:
     Renderer(Host& host,portable::RenderDevice& device,const std::filesystem::path& v,const std::filesystem::path& f,portable::UiReader reader)
-        :device_(device),raster_(host,device,v,f,true),atlases_(std::move(reader)){}
+        :device_(device),raster_(host,device,v,f,true),
+#ifdef PAL4_RGDS_STATIC_MESH
+         // Fit the common HUD, dialogue and combat sheets in one bounded LRU.
+         atlases_(std::move(reader),56u*1024*1024){
+#else
+         atlases_(std::move(reader)){
+#endif
+#ifdef PAL4_RGDS_STATIC_MESH
+        const auto prefetchStart=std::chrono::steady_clock::now();
+        // Warm the common dialogue and combat sheets through the normal bounded cache.
+        // Optional prefetch must not prevent startup on alternate asset sets.
+        for(const char* uri:{"pal4-ui:imagesets/portrait00.png?0,0,1,1,0",
+                             "pal4-ui:imagesets/portrait10.png?0,0,1,1,0",
+                             "pal4-ui:imagesets/zhujiemian0.png?0,0,1,1,0",
+                             "pal4-ui:imagesets/duihuakuang0.png?0,0,1,1,0",
+                             "pal4-ui:imagesets/maimai0.png?0,0,1,1,0",
+                             "pal4-ui:imagesets/MultiList0.png?0,0,1,1,0",
+                             "pal4-ui:imagesets/zi0.png?0,0,1,1,0",
+                             "pal4-ui:imagesets/gy0.png?0,0,1,1,0",
+                             "pal4-ui:imagesets/zhangdouxiaotouxiang0.png?0,0,1,1,0",
+                             "pal4-ui:imagesets/kuang0.png?0,0,1,1,0"}){
+            try{(void)atlases_.Read(uri);}catch(const std::runtime_error&){}
+        }
+        std::fprintf(stderr,"RGDS prefetch PAL4_RGDS_STATIC_MESH %.2fms\n",
+            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-prefetchStart).count());
+#endif
+    }
     ~Renderer() override {for(auto* g:geometries_)delete g;for(auto* t:textures_)t->destroy();}
     void SetLogicalSize(int width,int height){if(width<=0||height<=0)throw std::invalid_argument("invalid Vulkan UI logical size");logicalWidth_=width;logicalHeight_=height;}
     Rml::CompiledGeometryHandle CompileGeometry(Rml::Span<const Rml::Vertex> vertices,Rml::Span<const int> indices) override {
@@ -39,14 +86,37 @@ public:
         if(frame_!=device_.info().framesBegun){raster_.Begin();frame_=device_.info().framesBegun;}
         const auto area=ActiveViewport(device_);const float width=logicalWidth_?float(logicalWidth_):float(area.extent.width);
         const float height=logicalHeight_?float(logicalHeight_):float(area.extent.height);
+#ifdef PAL4_RGDS_STATIC_MESH
+        // Keep a failed vertex conversion out of later draw calls.
+        struct Rollback {
+            AtomicMesh& mesh;
+            std::size_t vertices,indices;
+            bool committed{};
+            ~Rollback(){if(!committed){mesh.vertices.resize(vertices);mesh.indices.resize(indices);}}
+        };
+        if(pending_.vertices.size()+geometry->vertices.size()>16384 || pending_.indices.size()+geometry->indices.size()>65536)Flush();
+        auto& mesh=pending_;
+        Rollback rollback{mesh,mesh.vertices.size(),mesh.indices.size()};
+#else
         AtomicMesh mesh;mesh.vertices.reserve(geometry->vertices.size());
+#endif
+        const auto base=static_cast<std::uint32_t>(mesh.vertices.size());
+        const auto first=static_cast<std::uint32_t>(mesh.indices.size());
         for(const auto& v:geometry->vertices){auto p=Rml::Vector4f(v.position.x+translation.x,v.position.y+translation.y,0,1);if(transformed_)p=transform_*p;
             if(!std::isfinite(p.w)||p.w<=0)throw std::runtime_error("unsupported Vulkan UI perspective clip");
             const auto& c=v.colour;mesh.vertices.push_back({{2*p.x/p.w/width-1,2*p.y/p.w/height-1,0},
                 {v.tex_coord.x,v.tex_coord.y},{c.red/255.f,c.green/255.f,c.blue/255.f,c.alpha/255.f}});}
-        for(int i:geometry->indices)mesh.indices.push_back(static_cast<std::uint32_t>(i));
-        mesh.batches.push_back({0,static_cast<std::uint32_t>(mesh.indices.size()),{1,1,1,1},image});
+        for(int i:geometry->indices)mesh.indices.push_back(base+static_cast<std::uint32_t>(i));
+        const auto count=static_cast<std::uint32_t>(geometry->indices.size());
+#ifdef PAL4_RGDS_STATIC_MESH
+        if(!mesh.batches.empty() && mesh.batches.back().texture==image)mesh.batches.back().indexCount+=count;
+        else mesh.batches.push_back({first,count,{1,1,1,1},image});
+        rollback.committed=true;
+        if(!grouping_)Flush();
+#else
+        mesh.batches.push_back({first,count,{1,1,1,1},image});
         raster_.Draw(mesh,{1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1},scissor_?&clip_:nullptr);
+#endif
     }
     Rml::TextureHandle LoadTexture(Rml::Vector2i& size,const Rml::String& path) override {
         const auto image=path.starts_with("pal4-ui:")?atlases_.Read(path):pal4::rmlui::ReadUiTexture({},path);
@@ -60,9 +130,20 @@ public:
         auto* image=rw::Texture::create(raster);if(!image){raster->destroy();throw std::runtime_error("Vulkan UI texture allocation failed");}
         textures_.insert(image);return reinterpret_cast<Rml::TextureHandle>(image);
     }
-    void ReleaseTexture(Rml::TextureHandle handle) override {auto* t=reinterpret_cast<rw::Texture*>(handle);if(textures_.erase(t))t->destroy();}
-    void EnableScissorRegion(bool value) override {scissor_=value;}
+    void ReleaseTexture(Rml::TextureHandle handle) override {
+#ifdef PAL4_RGDS_STATIC_MESH
+        Flush();
+#endif
+        auto* t=reinterpret_cast<rw::Texture*>(handle);if(textures_.erase(t))t->destroy();}
+    void EnableScissorRegion(bool value) override {
+#ifdef PAL4_RGDS_STATIC_MESH
+        if(value!=scissor_)Flush();
+#endif
+        scissor_=value;}
     void SetScissorRegion(Rml::Rectanglei rect) override {
+#ifdef PAL4_RGDS_STATIC_MESH
+        Flush();
+#endif
         const auto area=ActiveViewport(device_);const int width=logicalWidth_?logicalWidth_:int(area.extent.width),height=logicalHeight_?logicalHeight_:int(area.extent.height);
         const int l=std::clamp(rect.Left(),0,width),r=std::clamp(rect.Right(),0,width);
         const int t=std::clamp(rect.Top(),0,height),b=std::clamp(rect.Bottom(),0,height);empty_=r<=l||b<=t;
@@ -79,6 +160,11 @@ std::unique_ptr<Rml::RenderInterface> CreateRmlVulkanRenderer(Host& host,portabl
     const std::filesystem::path& vertex,const std::filesystem::path& fragment,portable::UiReader reader) {
     return std::make_unique<Renderer>(host,device,vertex,fragment,std::move(reader));
 }
+#ifdef PAL4_RGDS_STATIC_MESH
+void DrawRmlGroup(Rml::RenderInterface& renderer,const std::function<void()>& draw){
+    dynamic_cast<Renderer&>(renderer).Group(draw);
+}
+#endif
 void SetRmlVulkanLogicalSize(Rml::RenderInterface& renderer,int width,int height){
     auto* native=dynamic_cast<Renderer*>(&renderer);if(!native)throw std::invalid_argument("foreign Vulkan UI renderer");native->SetLogicalSize(width,height);
 }

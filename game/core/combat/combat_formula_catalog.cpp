@@ -95,16 +95,17 @@ LoadedFormulaTable LoadFormulaCatalog(const OriginalDatabaseCatalogs& database) 
 
 CombatFormulaCatalog CombatFormulaCatalog::ReadFromGameData(
     const std::filesystem::path& game_data) {
-    auto loaded = LoadFormulaCatalog(ReadGameplayDatabasePackage(game_data));
-    CombatFormulaCatalog result;
-    result.header_ = std::move(loaded.header);
-    result.warnings_ = std::move(loaded.warnings);
-    return result;
+    return FromCatalogs(ReadGameplayDatabasePackage(game_data));
 }
 
 CombatFormulaCatalog CombatFormulaCatalog::ReadDatabase(
     std::span<const std::uint8_t> database) {
-    auto loaded = LoadFormulaCatalog(ReadGameplayDatabase(database));
+    return FromCatalogs(ReadGameplayDatabase(database));
+}
+
+CombatFormulaCatalog CombatFormulaCatalog::FromCatalogs(
+    const OriginalDatabaseCatalogs& database) {
+    auto loaded = LoadFormulaCatalog(database);
     CombatFormulaCatalog result;
     result.header_ = std::move(loaded.header);
     result.warnings_ = std::move(loaded.warnings);

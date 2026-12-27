@@ -416,6 +416,16 @@ target_sources(pal4_portable_scene_data PRIVATE effects/rtk_prt_std_atomic_contr
     effects/rtk_prt_std_atomic_task_slot_resolver.cpp tasks/decress_task.cpp)
 # These two sources retain the original PC24 operation order and float stores.
 # Protect those boundaries without changing the rest of scene_data's math.
+if(PAL4_RGDS)
+    set_property(SOURCE scene/collision_surface.cpp APPEND PROPERTY COMPILE_DEFINITIONS PAL4_RGDS_INDEX_NEIGHBORS)
+    set_property(SOURCE ../media/media.cpp APPEND PROPERTY COMPILE_DEFINITIONS PAL4_RGDS_CSB_MUSIC)
+    set_property(SOURCE scene/arena_source.cpp APPEND PROPERTY COMPILE_DEFINITIONS PAL4_RGDS_WORLD_TEXTURES)
+    set_property(SOURCE effects/shadow_hook_names.cpp APPEND PROPERTY COMPILE_DEFINITIONS PAL4_RGDS_SHADOW_NAMES)
+    set_property(SOURCE session/game_session.cpp scene/application_states.cpp combat/combat_world_resources.cpp APPEND PROPERTY COMPILE_DEFINITIONS PAL4_RGDS_WORLD_JOB)
+    set_property(SOURCE characters/original_animation.cpp ../render/librw/native_actor_resource.cpp APPEND PROPERTY COMPILE_DEFINITIONS PAL4_RGDS_ANIMATION_CACHE)
+    set_property(SOURCE ../ui/game/minimap.cpp APPEND PROPERTY COMPILE_DEFINITIONS PAL4_RGDS_MINIMAP)
+    set_property(SOURCE effects/effect_particle.cpp effects/effect_playback.cpp APPEND PROPERTY COMPILE_DEFINITIONS PAL4_RGDS_PARTICLES)
+endif()
 set_property(SOURCE effects/effect_particle.cpp effects/particle_visual_object.cpp
     ../tests/graphics/effect_particle_tests.cpp
     APPEND PROPERTY COMPILE_OPTIONS
@@ -615,6 +625,9 @@ add_library(pal4_bcdec STATIC ../third_party/bcdec/bcdec.c)
 target_include_directories(pal4_bcdec SYSTEM PUBLIC ../third_party/bcdec)
 set_target_properties(pal4_bcdec PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_library(pal4_dds_codec STATIC effects/dds_texture.cpp)
+if(PAL4_RGDS)
+    target_compile_definitions(pal4_dds_codec PRIVATE PAL4_RGDS_DDS)
+endif()
 target_include_directories(pal4_dds_codec PUBLIC ..)
 target_link_libraries(pal4_dds_codec PRIVATE pal4_bcdec)
 target_compile_features(pal4_dds_codec PUBLIC cxx_std_20)
@@ -623,6 +636,10 @@ set_target_properties(pal4_dds_codec PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 target_include_directories(pal4_png PUBLIC ../third_party/lodepng)
 target_compile_definitions(pal4_png PUBLIC LODEPNG_NO_COMPILE_DISK)
+if(PAL4_RGDS)
+    target_compile_definitions(pal4_png PRIVATE LODEPNG_RGDS_ZLIB)
+    target_link_libraries(pal4_png PRIVATE ${CMAKE_DL_LIBS})
+endif()
 set_target_properties(pal4_png PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_sources(pal4_portable_scene_data PRIVATE effects/effect_sequence_anim.cpp
     tasks/sequence_anim_object.cpp tasks/sequence_anim_configuration.cpp

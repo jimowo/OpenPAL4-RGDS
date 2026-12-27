@@ -1,0 +1,17 @@
+pcm.pal4share {
+    type dmix
+    ipc_key 4084261
+    ipc_key_add_uid true
+    slave {
+        pcm "hw:0,0"
+        rate 48000
+        format S16_LE
+        channels 2
+        period_size 1024
+        buffer_size 4096
+    }
+}
+pcm.!default {
+    type plug
+    slave { pcm { type banana_eq slave.pcm "pal4share" } format S16_LE channels 2 rate 48000 }
+}

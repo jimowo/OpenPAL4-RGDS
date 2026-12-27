@@ -1,3 +1,7 @@
+#ifdef PAL4_RGDS_WORLD_JOB
+#include <future>
+#include <chrono>
+#endif
 #include "core/combat/combat_world_resources.h"
 #ifdef __APPLE__
 #include "core/resources/game_path.h"
@@ -93,6 +97,35 @@ CombatWorldResources::CombatWorldResources(std::filesystem::path game_data)
 
 CombatWorldResources::~CombatWorldResources() = default;
 
+#ifdef PAL4_RGDS_WORLD_JOB
+namespace {
+struct PendingCombatWorld {
+    std::filesystem::path root;
+    std::string area;
+    std::future<std::unique_ptr<CombatWorldResources>> task;
+    bool Ready() const {
+        return task.valid() && task.wait_for(std::chrono::seconds(0))==std::future_status::ready;
+    }
+};
+thread_local PendingCombatWorld pendingWorld;
+}
+
+void PrefetchCombatWorld(const std::filesystem::path& root, const std::string& area) noexcept {
+    try {
+        auto& pending=pendingWorld;
+        if(!SafeArea(area) || (pending.root==root && pending.area==area))return;
+        if(pending.task.valid() && !pending.Ready())return;
+        auto task=std::async(std::launch::async,[root,area]{
+            auto world=std::make_unique<CombatWorldResources>(root);
+            world->Load(area);
+            return world;
+        });
+        pending={root,area,std::move(task)};
+    } catch (...) {
+        // Loading remains available synchronously if a worker cannot start.
+    }
+}
+#endif
 void CombatWorldResources::Load(std::string_view area) {
     if (!SafeArea(area)) throw std::invalid_argument("invalid CombatWorld area");
     if (control_->state) {
@@ -100,6 +133,21 @@ void CombatWorldResources::Load(std::string_view area) {
         throw std::logic_error("CombatWorld must be reset before area replacement");
     }
 
+#ifdef PAL4_RGDS_WORLD_JOB
+    // The worker has its own thread-local slot and its own archive readers.
+    // Only transfer the finished CPU scene. Keep actor readers on this thread.
+    auto& pending=pendingWorld;
+    if(pending.root==game_data_ && pending.area==area && pending.Ready()){
+        pending.area.clear();
+        try {
+            auto prepared=pending.task.get();
+            control_->state=std::move(prepared->control_->state);
+            return;
+        } catch (...) {
+            // Retry through normal loading to preserve original diagnostics.
+        }
+    }
+#endif
     auto next = std::make_unique<State>();
     next->area = area;
 #ifdef __APPLE__

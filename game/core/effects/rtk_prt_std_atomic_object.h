@@ -51,6 +51,7 @@ public:
 
 class RtkPrtStdAtomicObject final {
 public:
+    static constexpr std::uint32_t preRenderSteps = 500u;
     // IDA 0x611530; factory 0x63e490 allocates 0x88 bytes.
     static RtkPrtStdAtomicObjectState& Construct(
         RtkPrtStdAtomicObjectState& state,

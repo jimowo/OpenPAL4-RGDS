@@ -30,6 +30,11 @@ public:
     bool ApplyScriptMusicStop(std::uint64_t target_operation,std::uint32_t mode,
                               float seconds,std::uint32_t threshold_bits);
     void PauseMusic(bool);
+#ifdef PAL4_RGDS_STATIC_MESH
+    bool EncounterReady() const;
+    void PrepareEncounter(const portable::SoundCommand&);
+    void PrepareRewards(const std::string& root);
+#endif
     void PlaySound(const portable::SoundCommand&);
     void StopSound(std::uint32_t handle);
     void PauseSound(std::uint32_t handle,bool paused);

@@ -2,7 +2,7 @@
 
 #include "atomic_raster.h"
 #include "atomic_clip_visibility.h"
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
 #include "static_lease_tracker.h"
 #endif
 #include <unordered_map>
@@ -66,13 +66,16 @@ public:
     };
     rw::vulkan::AtomicSubmission Callback() noexcept;
     void SetReducedDetail(bool enabled) noexcept {reduceDetail_=enabled;}
+#ifdef PAL4_RGDS_STATIC_MESH
+    void WarmSceneTexture(rw::Texture* t){if(device_ && preparedFrame_ && preparedFrame_==device_->info().framesBegun)raster_.WarmSceneTexture(t);}
+#endif
     bool ReduceDistantDetail() const noexcept {return reduceDetail_;}
 #ifdef __SWITCH__
     void BeginStaticPreparation();
     bool PrimeStaticMesh(rw::Atomic&,const void*,const std::shared_ptr<void>&,
                          std::optional<std::size_t> meshIndex={},const AtomicMesh* prepared=nullptr);
 #endif
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
     // Draw only an already-owned, compatible static cache entry. False means
     // the caller must execute the original librw path.
     static bool TrySubmitCachedScene(rw::Atomic&,const std::shared_ptr<void>&,const void*,std::size_t,
@@ -95,7 +98,7 @@ private:
 #endif
     };
     std::unordered_map<const void*,CachedMesh> staticMeshes_;
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
     StaticLeaseTracker staticLeaseTracker_;
 #endif
     // DrawMesh uploads synchronously; retain capacity, never a previous pose.
@@ -107,6 +110,6 @@ private:
     bool hasViewProjection_{};
     bool reduceDetail_{};
     portable::RenderDevice* device_{};
-    std::uint64_t preparedFrame_{},replacedUvComponents_{},staticDffCacheHits_{};
+    std::uint64_t preparedScope_{},preparedFrame_{},replacedUvComponents_{},staticDffCacheHits_{};
 };
 }

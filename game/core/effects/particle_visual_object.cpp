@@ -573,7 +573,7 @@ void ParticleVisualObject::AppendParticle(
 
 bool ParticleVisualObject::EmitParticles(
     ParticleVisualState& state, double delta,
-    IParticleEmissionRuntime& runtime) {
+    IParticleEmissionRuntime& runtime, std::span<const std::uint32_t> free_slots) {
     // 646B1E/646ECE: game x87 PC24 rounds FADD before FCOMP.
     const auto elapsed = static_cast<float>(static_cast<double>(
         std::bit_cast<float>(state.ReadWord(148u))) + delta);
@@ -615,9 +615,16 @@ bool ParticleVisualObject::EmitParticles(
     if (static_cast<std::int64_t>(active) + requested > limit)
         requested = limit - active;
     std::int32_t reused = 0;
-    for (auto entry = state.ReadWord(160u);
-         entry != state.ReadWord(164u);
-         entry += 4u) {
+    // Packing visits slots in native order. Only use its index if the
+    // allocation and live counts still agree, otherwise scan as before.
+    const auto begin=state.ReadWord(160u);
+    const auto slots=(state.ReadWord(164u)-begin)/4u;
+    const bool indexed=slots==state.ReadWord(204u) && active>=0 &&
+        unsigned(active)<=slots && free_slots.size()==slots-unsigned(active);
+    for(std::uint32_t i=0;i<(indexed?free_slots.size():slots);++i){
+        const auto slot=indexed?free_slots[i]:i;
+        if(slot>=slots)continue;
+        const auto entry=begin+slot*4u;
         const auto item = runtime.ReadWord(entry);
         if (runtime.ReadByte(item) == 0u) {
             InitializeDynamicProperties(state, item, runtime);
@@ -649,8 +656,8 @@ bool ParticleVisualObject::EmitParticles(
 
 int ParticleVisualObject::EmitTankParticles(
     ParticleVisualState& state, double delta,
-    IParticleEmissionRuntime& runtime) {
-    (void)EmitParticles(state, delta, runtime);
+    IParticleEmissionRuntime& runtime, std::span<const std::uint32_t> free_slots) {
+    (void)EmitParticles(state, delta, runtime,free_slots);
     const auto atomic = state.ReadWord(40u);
     auto plugin = runtime.ReadWord(atomic + runtime.PluginOffset());
     runtime.WriteWord(plugin + 64u,

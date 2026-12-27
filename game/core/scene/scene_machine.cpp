@@ -75,6 +75,11 @@ SceneMachine::~SceneMachine() = default;
 std::uint32_t SceneMachine::LogicalAddress() const noexcept{return impl_->id;}
 std::uint32_t SceneMachine::Read(std::uint32_t offset) const {
     Require(offset % 4 == 0 && offset < sizeof(Image), "Machine read outside image");
+    // The mapped prefix is owned by this image. Read the same live words
+    // without resolving a logical address for every published field.
+    if constexpr(std::endian::native==std::endian::little){
+        if(offset<sizeof(impl_->image.prefix))return impl_->image.prefix[offset/4];
+    }
     return impl_->memory.ReadDword(impl_->id + offset);
 }
 void SceneMachine::Write(std::uint32_t offset, std::uint32_t value) {

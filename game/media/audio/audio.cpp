@@ -2,6 +2,10 @@
 #include "music_stream.h"
 #include <SDL.h>
 #include <SDL_mixer.h>
+#ifdef PAL4_RGDS_STATIC_MESH
+#include "media/audio/sound_asset.h"
+#include <future>
+#endif
 #if defined(__SWITCH__) && !SDL_MIXER_VERSION_ATLEAST(2,6,0)
 #include "ports/switch/music_clock.h"
 #endif
@@ -11,6 +15,7 @@
 #include <cctype>
 #include <cmath>
 #include <map>
+#include <list>
 #include <ostream>
 #include <stdexcept>
 namespace pal4::sdl_game {
@@ -19,9 +24,64 @@ void Check(bool value){if(!value)throw std::runtime_error(std::string("SDL audio
 }
 struct Audio::Impl {
     struct Sample {
-        Mix_Chunk* chunk{};int channel=-1;std::uint64_t generation{};portable::SoundServices* owner{};bool task_paused{};
-        ~Sample(){if(channel>=0)Mix_HaltChannel(channel);if(chunk)Mix_FreeChunk(chunk);}
+        std::shared_ptr<Mix_Chunk> chunk;int channel=-1;std::uint64_t generation{};portable::SoundServices* owner{};bool task_paused{};
+        ~Sample(){if(channel>=0)Mix_HaltChannel(channel);}
     };
+#ifdef PAL4_RGDS_STATIC_MESH
+    struct CachedSound {
+        std::string member;
+        std::vector<std::uint8_t> bytes;
+        std::shared_ptr<Mix_Chunk> chunk;
+        bool prepared{};
+        std::size_t Size()const{return bytes.size()+chunk->alen;}
+    };
+    std::list<CachedSound> cache;
+    const CachedSound* encounter{};
+    std::size_t cachedBytes{};
+    std::future<std::list<CachedSound>> rewards;
+    void TrimCache(){
+        while(cachedBytes>8u*1024*1024 || cache.size()>96){
+            auto victim=std::prev(cache.end());
+            if(&*victim==encounter)--victim;
+            cachedBytes-=victim->Size();
+            cache.erase(victim);
+        }
+    }
+    void CollectRewards(){
+        if(!rewards.valid() || rewards.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
+        auto ready=rewards.get();
+        for(const auto& item:ready)cachedBytes+=item.Size();
+        cache.splice(cache.begin(),ready);
+        TrimCache();
+    }
+#endif
+    static std::shared_ptr<Mix_Chunk> Decode(const std::vector<std::uint8_t>& bytes){
+        auto* rw=SDL_RWFromConstMem(bytes.data(),static_cast<int>(bytes.size()));Check(rw!=nullptr);
+        std::shared_ptr<Mix_Chunk> chunk(Mix_LoadWAV_RW(rw,1),Mix_FreeChunk);Check(chunk!=nullptr);
+        return chunk;
+    }
+    std::shared_ptr<Mix_Chunk> LoadSound(const portable::SoundCommand& command){
+#ifdef PAL4_RGDS_STATIC_MESH
+        for(auto it=cache.begin();it!=cache.end();++it){
+            if(it->member!=command.member || it->bytes!=command.bytes)continue;
+            cache.splice(cache.begin(),cache,it);
+            if(encounter==&*it)(*bindings.trace)<<"encounter sound cache hit "<<command.member<<'\n';
+            if(it->prepared)(*bindings.trace)<<"reward sound cache hit "<<command.member<<'\n';
+            return it->chunk;
+        }
+#endif
+        auto chunk=Decode(command.bytes);
+#ifdef PAL4_RGDS_STATIC_MESH
+        // Each live channel retains its chunk independently of cache eviction.
+        constexpr std::size_t limit=8u*1024*1024;
+        if(command.bytes.size()+chunk->alen<=limit){
+            cache.push_front({command.member,command.bytes,chunk});
+            cachedBytes+=cache.front().Size();
+            TrimCache();
+        }
+#endif
+        return chunk;
+    }
     std::string music_member;
 #if defined(__SWITCH__) && !SDL_MIXER_VERSION_ATLEAST(2,6,0)
     SwitchMusicClock clock;
@@ -42,7 +102,13 @@ struct Audio::Impl {
             (*bindings.trace)<<"audio mixer opened rate=48000 channels=2 sound_slots=32"<<std::endl;}
         catch(...){if(opened)Mix_CloseAudio();Mix_Quit();SDL_QuitSubSystem(SDL_INIT_AUDIO);throw;}
     }
-    ~Impl(){samples.clear();music_stream.reset();Mix_HaltMusic();if(music)Mix_FreeMusic(music);if(opened)Mix_CloseAudio();Mix_Quit();if(initialized)SDL_QuitSubSystem(SDL_INIT_AUDIO);}
+    ~Impl(){samples.clear();
+#ifdef PAL4_RGDS_STATIC_MESH
+        // Join and release any unclaimed chunks before tearing down SDL_mixer.
+        rewards={};
+        cache.clear();
+#endif
+        music_stream.reset();Mix_HaltMusic();if(music)Mix_FreeMusic(music);if(opened)Mix_CloseAudio();Mix_Quit();if(initialized)SDL_QuitSubSystem(SDL_INIT_AUDIO);}
     void MusicPause(){
         const bool paused=app_paused||music_paused;
 #if defined(__SWITCH__) && !SDL_MIXER_VERSION_ATLEAST(2,6,0)
@@ -132,22 +198,57 @@ void Audio::PauseSound(std::uint32_t handle,bool paused){
     if(paused){if(!Mix_Paused(channel)){Mix_Pause(channel);(void)i->second->owner->Event(i->second->generation,handle,"paused");}}
     else if(!s.app_paused && Mix_Paused(channel)){Mix_Resume(channel);(void)i->second->owner->Event(i->second->generation,handle,"started");}
 }
+#ifdef PAL4_RGDS_STATIC_MESH
+bool Audio::EncounterReady() const{return impl_->encounter!=nullptr;}
+void Audio::PrepareRewards(const std::string& root){
+    if(impl_->rewards.valid())return;
+    std::vector<std::string> missing;
+    for(const auto* name:{"WA44.wav","WA45.wav","WA47.wav"})
+        if(std::none_of(impl_->cache.begin(),impl_->cache.end(),
+           [&](const auto& item){return item.member==name;}))missing.emplace_back(name);
+    if(missing.empty())return;
+    impl_->rewards=std::async(std::launch::async,[root,missing=std::move(missing)]{
+        std::list<Impl::CachedSound> ready;
+        try{
+            auto read=portable::OpenOriginalSoundArchive(root);
+            for(const auto& name:missing)try{
+                const auto path=std::string(portable::kOriginalSoundPrefix)+name;
+                auto bytes=read?read(path):portable::ReadOriginalSound(root,path);
+                if(bytes.empty() || bytes.size()>256u*1024)continue;
+                const auto info=portable::InspectWave(bytes);
+                if(info.codec!=1 || info.sample_rate<8000)continue;
+                auto chunk=Impl::Decode(bytes);
+                if(chunk->alen<=1024u*1024)ready.push_back({name,std::move(bytes),std::move(chunk),true});
+            }catch(const std::exception&){ /* A missing cue does not suppress later ones. */ }
+        }catch(const std::exception&){ /* Live playback retries through LoadSound. */ }
+        return ready;
+    });
+}
+void Audio::PrepareEncounter(const portable::SoundCommand& command){
+    if(EncounterReady() || command.bytes.empty() || command.bytes.size()>INT_MAX)return;
+    auto chunk=impl_->LoadSound(command);
+    if(!impl_->cache.empty() && impl_->cache.front().chunk==chunk)
+        impl_->encounter=&impl_->cache.front();
+}
+#endif
 void Audio::PlaySound(const portable::SoundCommand& command){
     auto& s=*impl_;if(command.bytes.size()>INT_MAX || command.loops<0)throw std::runtime_error("invalid mixer sound parameters");
     StopSound(command.handle);auto sample=std::make_unique<Impl::Sample>();sample->generation=command.generation;sample->owner=s.bindings.sound_owner();
     if(!s.Owns(*sample,command.handle))return;
-    auto* rw=SDL_RWFromConstMem(command.bytes.data(),static_cast<int>(command.bytes.size()));Check(rw!=nullptr);
-    sample->chunk=Mix_LoadWAV_RW(rw,1);Check(sample->chunk!=nullptr);
+    sample->chunk=s.LoadSound(command);
     Poll();int channel=-1;
     for(int i=0;i<32;++i){if(std::none_of(s.samples.begin(),s.samples.end(),[&](const auto& entry){return entry.second->channel==i;})){channel=i;break;}}
     if(channel<0)throw std::runtime_error("all mixer sound channels are owned");
-    sample->channel=Mix_PlayChannel(channel,sample->chunk,command.loops==0?-1:command.loops-1);Check(sample->channel>=0);
+    sample->channel=Mix_PlayChannel(channel,sample->chunk.get(),command.loops==0?-1:command.loops-1);Check(sample->channel>=0);
     if(!s.bindings.sound_owner()->Event(command.generation,command.handle,"prepared") || !s.bindings.sound_owner()->Event(command.generation,command.handle,"started"))throw std::logic_error("mixer sound start lost script owner");
     if(s.app_paused){Mix_Pause(sample->channel);s.bindings.sound_owner()->Event(command.generation,command.handle,"paused");}
     (*s.bindings.trace)<<"audio mixer sound started handle="<<command.handle<<" generation="<<command.generation<<" channel="<<sample->channel<<" member="<<command.member<<std::endl;
     s.samples.emplace(command.handle,std::move(sample));
 }
 void Audio::Poll(){
+#ifdef PAL4_RGDS_STATIC_MESH
+    impl_->CollectRewards();
+#endif
     auto& s=*impl_;const auto now=SDL_GetTicks();const float delta=s.music_last_tick?static_cast<float>(now-s.music_last_tick)*0.001f:0.0f;s.music_last_tick=now;
     if(s.music_stream && !s.movie_muted)s.music_stream->Update(delta);
     for(auto i=s.samples.begin();i!=s.samples.end();){

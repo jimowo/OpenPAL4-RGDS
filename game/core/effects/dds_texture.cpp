@@ -1,6 +1,10 @@
 #include "core/effects/dds_texture.h"
 #include "core/resources/texture_blocks.h"
 #include <bcdec.h>
+#ifdef PAL4_RGDS_DDS
+#include "core/base/frame_worker.h"
+#include <bit>
+#endif
 #include <array>
 #include <algorithm>
 #include <cstring>
@@ -38,6 +42,20 @@ void DecodeBc3(const std::uint8_t* block,std::uint8_t* rgba){
     const auto c0=Expand565(block[8]|(unsigned(block[9])<<8));
     const auto c1=Expand565(block[10]|(unsigned(block[11])<<8));
     const Rgb colors[]{c0,c1,Interpolate565(c0,c1),Interpolate565(c1,c0)};
+#ifdef PAL4_RGDS_DDS
+    static_assert(std::endian::native==std::endian::little);
+    std::uint32_t packed[4];
+    for(unsigned i=0;i<4;++i)
+        packed[i]=colors[i][0]|(colors[i][1]<<8)|(colors[i][2]<<16);
+    std::uint64_t bits;
+    std::memcpy(&bits,block,8);
+    bits>>=16;
+    auto indices=Word({block,16},12);
+    for(unsigned i=0;i<16;++i,bits>>=3,indices>>=2){
+        const auto pixel=packed[indices&3]|(alpha[bits&7]<<24);
+        std::memcpy(rgba+4*i,&pixel,4);
+    }
+#else
     for(unsigned group=0;group<2;++group){
         const auto* codes=block+2+3*group;
         unsigned bits=codes[0]|(unsigned(codes[1])<<8)|(unsigned(codes[2])<<16);
@@ -48,6 +66,7 @@ void DecodeBc3(const std::uint8_t* block,std::uint8_t* rgba){
             rgba[3]=static_cast<std::uint8_t>(alpha[bits&7]);
         }
     }
+#endif
 }
 void DecodeBlock(const void* block,unsigned format,void* pixels){
     if(format==0x31545844)bcdec_bc1(block,pixels,16);
@@ -63,10 +82,37 @@ std::vector<std::uint8_t> DecodeTextureBlockLevel(const Texture& image,std::size
     const unsigned format=type==BlockCompression::bc1?0x31545844:type==BlockCompression::bc2?0x33545844:0x35545844;
     const unsigned block_bytes=type==BlockCompression::bc1?8:16,columns=(width+3)/4,rows=(height+3)/4;const auto& source=image.blocks->levels[level];
     Require(source.size()==std::size_t(columns)*rows*block_bytes,"invalid DDS block level storage");std::vector<std::uint8_t> result(std::size_t(width)*height*4);
-    for(unsigned y=0;y<rows;++y)for(unsigned x=0;x<columns;++x){
-        std::array<std::uint32_t,16> decoded{};DecodeBlock(source.data()+(std::size_t(y)*columns+x)*block_bytes,format,decoded.data());const auto* pixels=reinterpret_cast<const std::uint8_t*>(decoded.data());
-        for(unsigned row=0;row<4&&y*4+row<height;++row)for(unsigned col=0;col<4&&x*4+col<width;++col)std::memcpy(result.data()+(std::size_t(y*4+row)*width+x*4+col)*4,pixels+(row*4+col)*4,4);
-    }
+    const auto decode=[&](unsigned begin,unsigned end){
+        for(unsigned y=begin;y<end;++y)for(unsigned x=0;x<columns;++x){
+            std::array<std::uint32_t,16> decoded{};DecodeBlock(source.data()+(std::size_t(y)*columns+x)*block_bytes,format,decoded.data());const auto* pixels=reinterpret_cast<const std::uint8_t*>(decoded.data());
+#ifdef PAL4_RGDS_DDS
+            if(x*4+4<=width && y*4+4<=height){
+                auto* dst=result.data()+(std::size_t(y)*width+x)*16;
+                for(unsigned row=0;row<4;++row)std::memcpy(dst+row*width*4,pixels+row*16,16);
+                continue;
+            }
+#endif
+            for(unsigned row=0;row<4&&y*4+row<height;++row)for(unsigned col=0;col<4&&x*4+col<width;++col)std::memcpy(result.data()+(std::size_t(y*4+row)*width+x*4+col)*4,pixels+(row*4+col)*4,4);
+        }
+    };
+#ifdef PAL4_RGDS_DDS
+    // All source bounds are validated above. Workers own disjoint block rows.
+    if(result.size()>=256*1024 && rows>=8 && FrameWorker::Enabled()){
+        static thread_local FrameWorker workers[3];
+        try{
+            for(unsigned i=0;i<3;++i){
+                const auto from=i*rows/4,to=(i+1)*rows/4;
+                if(!workers[i].Submit([&,from,to]{decode(from,to);}))decode(from,to);
+            }
+            decode(3*rows/4,rows);
+        }catch(...){
+            for(auto& w:workers)try{w.Wait();}catch(...){}
+            throw;
+        }
+        for(auto& w:workers)w.Wait();
+    }else
+#endif
+    decode(0,rows);
     return result;
 }
 Texture DecodeDdsTexture(std::span<const std::uint8_t> bytes){

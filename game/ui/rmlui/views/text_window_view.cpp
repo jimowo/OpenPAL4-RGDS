@@ -1,3 +1,5 @@
+#include <chrono>
+#include <cstdio>
 #include "original_font_source.h"
 #include "ui/rmlui/views/viewport.h"
 #include "ui/rmlui/views/text_window_view.h"
@@ -54,7 +56,19 @@ class TextWindow final:public TextWindowView {
     }
     void Events(){for(const auto& event:session_.DrainEvents())if(event.type=="click"&&event.control=="BtnOk"&&!snapshot_.hint){if(close_(view_.generation,view_.id)){Close();break;}}}
 public:
-    TextWindow(Rml::Context& context,std::string root,UiReader reader,TextWindowClose close):context_(context),root_(std::move(root)),session_(context,root_),assets_(std::move(reader)),close_(std::move(close)){if(!close_)throw std::invalid_argument("missing text window close callback");}
+    TextWindow(Rml::Context& context,std::string root,UiReader reader,TextWindowClose close):context_(context),root_(std::move(root)),session_(context,root_),assets_(std::move(reader)),close_(std::move(close)){
+        if(!close_)throw std::invalid_argument("missing text window close callback");
+#ifdef PAL4_RGDS_TEXT_PREFETCH
+        const auto prefetchStart=std::chrono::steady_clock::now();
+        // Resolve through the same catalog and host cache as RichTextViewport.
+        for(const char* font:{"system","systemBold"}){
+            try{(void)session_.SourceMetrics(font,13);}
+            catch(const std::runtime_error&){}
+        }
+        std::fprintf(stderr,"RGDS prefetch PAL4_RGDS_TEXT_PREFETCH %.2fms\n",
+            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-prefetchStart).count());
+#endif
+    }
     ~TextWindow() override{try{Close();}catch(...) {}}
     void Prepare(const TutorialView& view,const TutorialPresentation& presentation) override{
         if(!view.visible){Close();return;}

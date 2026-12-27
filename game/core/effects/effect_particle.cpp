@@ -1,3 +1,6 @@
+#ifdef PAL4_RGDS_PARTICLES
+#include "particle_jobs.h"
+#endif
 #include "core/effects/effect_particle.h"
 #include "core/effects/effect_billboard.h"
 #include "core/effects/hook_effect.h"
@@ -39,6 +42,11 @@ struct EffectParticle::Impl final:IRtkPrtStdAtomicConfigurationRuntime,IRtkPrtSt
     BinaryXmlNode document;EffectTextures& textures;ParticleRandom& random;ParticleCounts& counts;
     RtkPrtStdAtomicObjectState object{};ParticleVisualState state{};
     std::shared_ptr<const EffectTexture> texture;bool allocated{},constructed{},counted{},tank_live{},frame_live{};
+    std::vector<unsigned> freeSlots;
+#ifdef PAL4_RGDS_PARTICLES
+    unsigned warmSteps{};
+    std::vector<unsigned> expiring;
+#endif
     unsigned flags{},active_count{},src{},dst{},alpha{},held_texture{},locked{};
     ParticleBufferHeap heap;
     // Particle allocation tokens are never reused; cache only verified 92-byte
@@ -322,15 +330,30 @@ struct EffectParticle::Impl final:IRtkPrtStdAtomicConfigurationRuntime,IRtkPrtSt
         // page for every particle in both loops.
         unsigned pointer_begin{}, pointer_end{};
         std::span<std::byte> pointer_array{};
-#if defined(__SWITCH__) && defined(__aarch64__)
+#if (defined(__SWITCH__) || defined(PAL4_RGDS_PARTICLES)) && defined(__aarch64__)
         bool nearest_even{};
+#endif
+#ifdef PAL4_RGDS_PARTICLES
+        bool partialPack{};
+        bool DeferAppearance(float age,float lifetime,double delta,unsigned slot){
+            if(owner.warmSteps<=1)return false;
+            if(static_cast<float>(static_cast<double>(age)+delta)<lifetime)return true;
+            owner.expiring.push_back(slot);
+            return false;
+        }
+        unsigned NextPackedSlot(unsigned index,unsigned count){
+            if(!partialPack)return index;
+            if(nextExpiry==owner.expiring.size())return count;
+            return owner.expiring[nextExpiry++];
+        }
+        unsigned nextExpiry{};
 #endif
         explicit FrameAccess(Impl& value):owner(value) {
             pointer_begin=owner.state.ReadWord(160u);
             pointer_end=owner.state.ReadWord(164u);
             if(pointer_begin && pointer_end>pointer_begin)
                 pointer_array=owner.heap.Memory(pointer_begin,pointer_end-pointer_begin);
-#if defined(__SWITCH__) && defined(__aarch64__)
+#if (defined(__SWITCH__) || defined(PAL4_RGDS_PARTICLES)) && defined(__aarch64__)
             std::uint64_t fpcr;
             asm volatile("mrs %0, fpcr" : "=r"(fpcr));
             nearest_even=(fpcr & (3ull<<22))==0;
@@ -353,6 +376,7 @@ struct EffectParticle::Impl final:IRtkPrtStdAtomicConfigurationRuntime,IRtkPrtSt
             void WriteWord(unsigned offset,unsigned v){std::memcpy(data+offset,&v,4);}
             void WriteByte(unsigned offset,std::uint8_t v){data[offset]=std::byte(v);}
             void Advance(){address+=stride;data+=stride;}
+            void Skip(unsigned n){address+=stride*n;data+=stride*n;}
         };
         unsigned ReadWord(unsigned a){unsigned v;if(a>=pointer_begin && a<pointer_end && pointer_end-a>=4u && !pointer_array.empty())std::memcpy(&v,pointer_array.data()+(a-pointer_begin),4);else std::memcpy(&v,owner.heap.Memory(a,4).data(),4);return v;}
         void WriteWord(unsigned a,unsigned v){std::memcpy(owner.heap.Memory(a,4).data(),&v,4);}
@@ -368,7 +392,7 @@ struct EffectParticle::Impl final:IRtkPrtStdAtomicConfigurationRuntime,IRtkPrtSt
                 return value;
             };
         }
-#if defined(__SWITCH__) && defined(__aarch64__)
+#if (defined(__SWITCH__) || defined(PAL4_RGDS_PARTICLES)) && defined(__aarch64__)
         float EvaluateParticleCurve(float start,float slope,float age,bool store_product_as_float) const {
             if(nearest_even)
                 return particle_frame_detail::ParticleCurveValueBinary32(start,slope,age,store_product_as_float);
@@ -389,10 +413,26 @@ struct EffectParticle::Impl final:IRtkPrtStdAtomicConfigurationRuntime,IRtkPrtSt
             Require(allocation.size()==92u,"invalid particle record allocation");
             return {allocation.data()};
         }
+        void InactiveSlot(unsigned i){owner.freeSlots.push_back(i);}
         unsigned ObjectTransform(unsigned f){return owner.ObjectTransform(f);}
         ParticleVisualPoint TransformVector(unsigned m,ParticleVisualPoint p){return owner.TransformVector(m,p);}
         ParticleVisualPoint TransformPosition(unsigned m,ParticleVisualPoint p){return owner.TransformPosition(m,p);}
-        ParticleVisualPoint Normalize(ParticleVisualPoint p){return owner.Normalize(p);}
+        ParticleVisualPoint Normalize(ParticleVisualPoint p){
+#if defined(PAL4_RGDS_PARTICLES) && defined(__aarch64__)
+            // Within this range the PC24 products, sums and scaled components
+            // all fit normal binary32 (or zero). Contraction is disabled.
+            const auto fits=[](float v){
+                const unsigned bits=std::bit_cast<unsigned>(v)&0x7fffffffu;
+                return !bits || (bits>=0x29000000u && bits<=0x56000000u);
+            };
+            if(nearest_even && fits(p.x) && fits(p.y) && fits(p.z)){
+                const float squared=(p.x*p.x+p.y*p.y)+p.z*p.z;
+                const float inverse=rw_math::InvSqrt(squared);
+                return {p.x*inverse,p.y*inverse,p.z*inverse};
+            }
+#endif
+            return owner.Normalize(p);
+        }
         ParticleStream Lock(unsigned t,unsigned stream,unsigned access){
             const auto capacity=owner.state.ReadWord(200u);
             Require(owner.state.ReadWord(204u)<=capacity,
@@ -409,10 +449,35 @@ struct EffectParticle::Impl final:IRtkPrtStdAtomicConfigurationRuntime,IRtkPrtSt
         Require(allocated && state.ReadByte(0) && state.ReadWord(124)<=1u &&
                 (state.ReadByte(55)==0 || !hook_vertices.empty()),"particle update prerequisites");
         if(!skip && !hook_vertices.empty())RefreshHookPoints();
-        if(!skip && state.ReadByte(1)){profile::Scope timing("particles.emit");if(state.ReadWord(124)==0)(void)ParticleVisualObject::EmitTankParticles(state,delta,*this);else (void)ParticleVisualObject::EmitCollectionParticles(state,delta,*this);}
+#ifdef PAL4_RGDS_PARTICLES
+        ParticleJobs::BeforeEmit(this);
+#endif
+        if(!skip && state.ReadByte(1)){profile::Scope timing("particles.emit");if(state.ReadWord(124)==0)(void)ParticleVisualObject::EmitTankParticles(state,delta,*this,freeSlots);else (void)ParticleVisualObject::EmitCollectionParticles(state,delta,*this);}
+#ifdef PAL4_RGDS_PARTICLES
+        if(!warmSteps && state.ReadWord(124)==0 && hook_vertices.empty() &&
+           ParticleJobs::Queue(this,delta,[](void* p,double dt){static_cast<Impl*>(p)->Simulate(dt);}))return;
+#endif
+        Simulate(delta);
+    }
+    void Simulate(double delta){
         FrameAccess data{*this};
+#ifdef PAL4_RGDS_PARTICLES
+        expiring.clear();
+#endif
         {profile::Scope timing("particles.simulate");const auto start=profile::active?profile::Now():0.;ParticleSimulationStateView view(state);(void)particle_frame_detail::SimulateParticles(view,delta,data);if(profile::active){++profile::current.particle_updates;profile::current.particle_simulate_ms+=profile::Now()-start;}}
-        {profile::Scope timing("particles.stream");if(state.ReadWord(124)==0){const auto start=profile::active?profile::Now():0.;(void)particle_frame_detail::RenderTank(state,data);if(profile::active){++profile::current.particle_tank_packs;profile::current.particle_tank_pack_ms+=profile::Now()-start;}}else {if(profile::active)++profile::current.particle_collection_updates;const auto bits=std::bit_cast<std::uint64_t>(delta);(void)ParticleVisualObject::RenderCollection(state,static_cast<unsigned>(bits),static_cast<unsigned>(bits>>32u),0u,*this);}}
+#ifdef PAL4_RGDS_PARTICLES
+        // First pack allocates streams in their original order. Keep the last
+        // live attributes of expired slots (RenderTank clears only colour).
+        // An empty free list makes emission scan slots in the same order.
+        data.partialPack=warmSteps && --warmSteps && !streams.empty();
+        if(data.partialPack && expiring.empty()){
+            freeSlots.clear();
+            seconds+=delta;
+            ++updates;
+            return;
+        }
+#endif
+        {profile::Scope timing("particles.stream");if(state.ReadWord(124)==0){const auto start=profile::active?profile::Now():0.;freeSlots.clear();(void)particle_frame_detail::RenderTank(state,data);if(profile::active){++profile::current.particle_tank_packs;profile::current.particle_tank_pack_ms+=profile::Now()-start;}}else {if(profile::active)++profile::current.particle_collection_updates;const auto bits=std::bit_cast<std::uint64_t>(delta);(void)ParticleVisualObject::RenderCollection(state,static_cast<unsigned>(bits),static_cast<unsigned>(bits>>32u),0u,*this);}}
         seconds+=delta;++updates;
     }
     std::uint8_t UpdateState(unsigned r,double delta,unsigned argument,std::uint8_t skip) override{CheckResource(r);Require(argument==0,"particle external update context is not bound");Advance(delta,skip!=0);return 1;}
@@ -446,26 +511,42 @@ EffectParticle::EffectParticle(const BinaryXmlNode& d,EffectTextures& t,Particle
             "invalid original rigid hook emitter vertices");
     impl_->LoadHook(emitter_world);
 }
-EffectParticle::~EffectParticle()=default;
-void EffectParticle::Advance(double elapsed,bool skip){Require(std::isfinite(elapsed) && elapsed>=0,"invalid particle delta");if(!impl_->hook_vertices.empty()){impl_->Advance(elapsed,skip);return;}const auto original=impl_->object.words[2];if(skip)impl_->object.words[2]|=0x01000000;try{(void)RtkPrtStdAtomicControl::Advance(impl_->object,elapsed,*impl_);}catch(...){impl_->object.words[2]=original;throw;}impl_->object.words[2]=original;}
-void EffectParticle::SetEmission(bool enabled){impl_->state.WriteByte(1,enabled);}
-void EffectParticle::Show(bool visible){if(visible)(void)RtkPrtStdAtomicControl::EnablePlayback(impl_->object);else (void)RtkPrtStdAtomicControl::DisablePlayback(impl_->object);}
+EffectParticle::~EffectParticle(){
+#ifdef PAL4_RGDS_PARTICLES
+    ParticleJobs::Retire(impl_.get());
+#endif
+}
+static inline void SyncTanks(){
+#ifdef PAL4_RGDS_PARTICLES
+    ParticleJobs::Sync();
+#endif
+}
+void EffectParticle::Advance(double elapsed,bool skip){SyncTanks();Require(std::isfinite(elapsed) && elapsed>=0,"invalid particle delta");if(!impl_->hook_vertices.empty()){impl_->Advance(elapsed,skip);return;}const auto original=impl_->object.words[2];if(skip)impl_->object.words[2]|=0x01000000;try{(void)RtkPrtStdAtomicControl::Advance(impl_->object,elapsed,*impl_);}catch(...){impl_->object.words[2]=original;throw;}impl_->object.words[2]=original;}
+void EffectParticle::SetEmission(bool enabled){SyncTanks();impl_->state.WriteByte(1,enabled);}
+void EffectParticle::Show(bool visible){SyncTanks();if(visible)(void)RtkPrtStdAtomicControl::EnablePlayback(impl_->object);else (void)RtkPrtStdAtomicControl::DisablePlayback(impl_->object);}
 bool EffectParticle::Visible() const{return !impl_->hook_vertices.empty()?impl_->state.ReadByte(0)!=0:(impl_->object.words[1]&0xff)!=0 && (impl_->object.words[1]>>24)!=0;}
-void EffectParticle::Reset(){(void)RtkPrtStdAtomicControl::Reset(impl_->object,0x9000,impl_->reset_runtime);}
-void EffectParticle::PreRender(){(void)RtkPrtStdAtomicObject::Update(impl_->object,*impl_);}
-void EffectParticle::SetTimedMode(bool enabled){impl_->object.words[2]=(impl_->object.words[2]&0x00ffffff)|(unsigned(enabled)<<24);}
+void EffectParticle::Reset(){SyncTanks();impl_->freeSlots.clear();(void)RtkPrtStdAtomicControl::Reset(impl_->object,0x9000,impl_->reset_runtime);}
+void EffectParticle::PreRender(){
+    SyncTanks();
+#ifdef PAL4_RGDS_PARTICLES
+    struct ResetSteps { unsigned& remaining; ~ResetSteps(){remaining=0;} } reset{impl_->warmSteps};
+    if(impl_->state.ReadWord(124)==0 && impl_->hook_vertices.empty())impl_->warmSteps=RtkPrtStdAtomicObject::preRenderSteps;
+#endif
+    (void)RtkPrtStdAtomicObject::Update(impl_->object,*impl_);
+}
+void EffectParticle::SetTimedMode(bool enabled){SyncTanks();impl_->object.words[2]=(impl_->object.words[2]&0x00ffffff)|(unsigned(enabled)<<24);}
 std::array<float,3> EffectParticle::Scale() const{std::array<unsigned,3> bits{};(void)RtkPrtStdAtomicProperties::GetScale(impl_->object,bits,impl_->facets);return std::bit_cast<std::array<float,3>>(bits);}
-void EffectParticle::SetScale(std::array<float,3> scale,bool relative){for(float f:scale)Require(std::isfinite(f),"nonfinite particle scale");(void)RtkPrtStdAtomicProperties::SetScale(impl_->object,scale,relative,impl_->facets);}
+void EffectParticle::SetScale(std::array<float,3> scale,bool relative){SyncTanks();for(float f:scale)Require(std::isfinite(f),"nonfinite particle scale");(void)RtkPrtStdAtomicProperties::SetScale(impl_->object,scale,relative,impl_->facets);}
 std::array<float,3> EffectParticle::Rotation()const{std::array<unsigned,3> bits{};(void)RtkPrtStdAtomicProperties::GetRotation(impl_->object,bits,impl_->facets);return std::bit_cast<std::array<float,3>>(bits);}
-void EffectParticle::SetRotation(std::array<float,3> rotation,bool relative){for(float f:rotation)Require(std::isfinite(f),"nonfinite particle rotation");(void)RtkPrtStdAtomicProperties::SetRotation(impl_->object,rotation,relative,impl_->facets);}
+void EffectParticle::SetRotation(std::array<float,3> rotation,bool relative){SyncTanks();for(float f:rotation)Require(std::isfinite(f),"nonfinite particle rotation");(void)RtkPrtStdAtomicProperties::SetRotation(impl_->object,rotation,relative,impl_->facets);}
 std::array<float,3> EffectParticle::Position()const{std::array<unsigned,3> bits{};(void)RtkPrtStdAtomicTaskFacets::GetPositionWords(impl_->object,bits,impl_->facets);return std::bit_cast<std::array<float,3>>(bits);}
-void EffectParticle::SetPosition(std::array<float,3> position,bool relative){for(float f:position)Require(std::isfinite(f),"nonfinite particle position");(void)RtkPrtStdAtomicTaskFacets::SetPosition(impl_->object,position,relative,impl_->facets);}
+void EffectParticle::SetPosition(std::array<float,3> position,bool relative){SyncTanks();for(float f:position)Require(std::isfinite(f),"nonfinite particle position");(void)RtkPrtStdAtomicTaskFacets::SetPosition(impl_->object,position,relative,impl_->facets);}
 std::uint32_t EffectParticle::TaskFacet(std::uint32_t owner,std::string_view task)const{unsigned facet{};(void)RtkPrtStdAtomicTaskSlotResolver::Resolve(owner,task,facet);return facet;}
 std::uint32_t EffectParticle::RotationTaskFacet(std::uint32_t owner,std::string_view task)const{unsigned facet{};(void)RtkPrtStdAtomicTaskSlotResolver::Resolve(owner,task,facet);return facet;}
 std::array<std::uint8_t,4> EffectParticle::Color() const{std::array<std::uint8_t,4> color{};const std::array<std::uint8_t*,4> output{&color[0],&color[1],&color[2],&color[3]};(void)RtkPrtStdAtomicProperties::GetColor(impl_->object,output,impl_->facets);return color;}
-void EffectParticle::SetColor(std::array<std::uint8_t,4> color){(void)RtkPrtStdAtomicProperties::SetColor(impl_->object,color,impl_->facets);}
-void EffectParticle::SetColorMode(std::uint8_t mode){(void)RtkPrtStdAtomicProperties::SetResourceMode(impl_->object,mode,impl_->facets);}
-void EffectParticle::ApplyRevolution(const std::array<float,3>& origin,const std::array<float,6>& motion){
+void EffectParticle::SetColor(std::array<std::uint8_t,4> color){SyncTanks();(void)RtkPrtStdAtomicProperties::SetColor(impl_->object,color,impl_->facets);}
+void EffectParticle::SetColorMode(std::uint8_t mode){SyncTanks();(void)RtkPrtStdAtomicProperties::SetResourceMode(impl_->object,mode,impl_->facets);}
+void EffectParticle::ApplyRevolution(const std::array<float,3>& origin,const std::array<float,6>& motion){SyncTanks();
     struct Runtime final:LocalRevolutionFrame<IRtkPrtStdAtomicRevoluteRuntime> {
         EffectParticle& owner;
         explicit Runtime(EffectParticle& p):LocalRevolutionFrame(Impl::frame,p.impl_->position),owner(p){}
@@ -482,10 +563,10 @@ void EffectParticle::ApplyRevolution(const std::array<float,3>& origin,const std
     (void)RtkPrtStdAtomicRevoluteFrame::Apply(impl_->object,origin,
         {motion[0],motion[1],motion[2]},{motion[3],motion[4],motion[5]},0,runtime);
 }
-void EffectParticle::StopEmission(){(void)RtkPrtStdAtomicTaskFacets::DisableResourceFlag(impl_->object,impl_->facets);}
-void EffectParticle::SetEmissionTime(float seconds,bool increase){Require(std::isfinite(seconds) && seconds>0,"invalid particle emission interval");(void)RtkPrtStdAtomicTaskFacets::SetEmissionTime(impl_->object,seconds,increase,0,impl_->facets);}
-std::vector<ParticleVertexData> EffectParticle::Snapshot() const{std::vector<ParticleVertexData> result;impl_->SnapshotInto(result);return result;}
-std::span<const ParticleVertexData> EffectParticle::SnapshotView() const{impl_->SnapshotInto(impl_->snapshot_scratch);return impl_->snapshot_scratch;}
+void EffectParticle::StopEmission(){SyncTanks();(void)RtkPrtStdAtomicTaskFacets::DisableResourceFlag(impl_->object,impl_->facets);}
+void EffectParticle::SetEmissionTime(float seconds,bool increase){SyncTanks();Require(std::isfinite(seconds) && seconds>0,"invalid particle emission interval");(void)RtkPrtStdAtomicTaskFacets::SetEmissionTime(impl_->object,seconds,increase,0,impl_->facets);}
+std::vector<ParticleVertexData> EffectParticle::Snapshot() const{SyncTanks();std::vector<ParticleVertexData> result;impl_->SnapshotInto(result);return result;}
+std::span<const ParticleVertexData> EffectParticle::SnapshotView() const{SyncTanks();impl_->SnapshotInto(impl_->snapshot_scratch);return impl_->snapshot_scratch;}
 bool EffectParticle::IsCollection()const{return impl_->state.ReadWord(124u)==1u;}
 std::vector<const EffectBillboard*> EffectParticle::CollectionVisuals()const{auto& p=*impl_;std::vector<const EffectBillboard*> result;for(unsigned i=0;i<p.state.ReadWord(204u);++i)result.push_back(p.collection.at(p.ReadWord(p.state.ReadWord(176u)+i*4u)).get());return result;}
 const EffectBillboard& EffectParticle::CollectionTemplate()const{Require(!impl_->collection.empty(),"particle collection has no visual templates");return *impl_->collection.begin()->second;}
@@ -496,9 +577,9 @@ const std::array<float,16>& EffectParticle::Transform() const{return impl_->matr
 unsigned EffectParticle::DestinationBlend() const{return IsCollection()?impl_->state.ReadWord(196u):impl_->dst;}
 unsigned EffectParticle::Capacity() const{return impl_->state.ReadWord(200);}
 double EffectParticle::Duration() const{return RtkPrtStdAtomicObject::GetDuration(impl_->object,*impl_);}
-void EffectParticle::SetParentTransform(const std::array<float,16>& parent){ValidateEffectMatrix(parent);impl_->parent=parent;(void)impl_->UpdateObjects(Impl::frame);}
-void EffectParticle::SetSceneCamera(const RenderCamera& camera){if(impl_->state.ReadByte(52u))for(auto& [_,visual]:impl_->collection)visual->SetSceneCamera(camera);}
-void EffectParticle::WriteReport(std::ostream& out,bool include_particles) const{
+void EffectParticle::SetParentTransform(const std::array<float,16>& parent){SyncTanks();ValidateEffectMatrix(parent);impl_->parent=parent;(void)impl_->UpdateObjects(Impl::frame);}
+void EffectParticle::SetSceneCamera(const RenderCamera& camera){SyncTanks();if(impl_->state.ReadByte(52u))for(auto& [_,visual]:impl_->collection)visual->SetSceneCamera(camera);}
+void EffectParticle::WriteReport(std::ostream& out,bool include_particles) const{SyncTanks();
     auto& owner=*impl_;const auto& s=owner;out<<std::setprecision(9)<<"{\"seconds\":"<<s.seconds<<",\"updates\":"<<s.updates<<",\"capacity\":"<<s.state.ReadWord(200)<<",\"slots\":"<<s.state.ReadWord(204)<<",\"live\":"<<s.state.ReadWord(208)<<",\"source_blend\":"<<s.src<<",\"destination_blend\":"<<s.dst<<",\"texture\":"<<std::quoted(s.texture->member)<<",\"rgba_crc32\":"<<s.texture->rgba_crc32<<",\"heap_bytes\":"<<s.heap.Bytes()<<",\"matrix\":[";for(unsigned i=0;i<16;++i){if(i)out<<',';out<<s.matrix[i];}out<<"],\"particles\":[";
     if(include_particles){const auto snapshot=Snapshot();for(std::size_t i=0;i<snapshot.size();++i){if(i)out<<',';const auto& p=snapshot[i];out<<"{\"position\":["<<p.position[0]<<','<<p.position[1]<<','<<p.position[2]<<"],\"color\":["<<unsigned(p.color[0])<<','<<unsigned(p.color[1])<<','<<unsigned(p.color[2])<<','<<unsigned(p.color[3])<<"],\"size\":["<<p.size[0]<<','<<p.size[1]<<"],\"rotation\":"<<p.rotation<<'}';}}out<<"],\"visible\":"<<(Visible()?"true":"false")<<",\"running\":"<<((s.object.words[1]>>16)&255)<<",\"timed\":"<<(s.object.words[2]>>24)<<",\"emitting\":"<<unsigned(s.state.ReadByte(1))<<",\"decreasing\":"<<unsigned(s.state.ReadByte(5))<<",\"emission_rate\":"<<s.state.ReadWord(8)<<",\"emission_limit\":"<<s.state.ReadWord(12);if(!include_particles)out<<",\"particles_omitted\":true";
     if(include_particles){

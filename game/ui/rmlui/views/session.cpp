@@ -29,9 +29,28 @@ std::string EscapeText(std::string_view value) {
     }
     return result;
 }
+struct Session::Catalog {
+    std::unordered_map<std::string,std::string> sprites;
+    std::unordered_map<std::string,portable::UiSequencePlayback> initial;
+};
 Session::Session(Rml::Context& context,std::string asset_root) : context_(context),asset_root_(std::move(asset_root)) {
     if(asset_root_.empty())return;
     if(asset_root_.back()!='/')asset_root_+='/';
+#ifdef PAL4_RGDS_SHARED_CATALOG
+    // Generated files are immutable for the lifetime of the UI. Do not keep
+    // them alive after the last session using this asset root is destroyed.
+    struct Entry {
+        Rml::FileInterface* files{};
+        std::string root;
+        std::weak_ptr<const Catalog> catalog;
+    };
+    static thread_local Entry last;
+    if(last.files==Rml::GetFileInterface() && last.root==asset_root_){
+        catalog_=last.catalog.lock();
+        if(catalog_)return;
+    }
+#endif
+    auto loaded=std::make_shared<Catalog>();
     auto read=[&](const std::string& name) {
         std::string data;
         if(!Rml::GetFileInterface()->LoadFile(asset_root_+name,data))throw std::runtime_error("missing generated UI resource: "+name);
@@ -46,12 +65,23 @@ Session::Session(Rml::Context& context,std::string asset_root) : context_(contex
             callback(line.substr(0,tab),line.substr(tab+1));
         }
     };
-    catalog("sprites.txt",[&](const auto& name,const auto& path){sprites_[name]=asset_root_+path;});
+    catalog("sprites.txt",[&](const auto& name,const auto& path){loaded->sprites[name]=asset_root_+path;});
     catalog("sequences.txt",[&](const auto& name,const auto& path){
         auto definition=portable::ParseUiSequence(read(path));
         if(definition.name!=name)throw std::runtime_error("UI sequence catalog name mismatch");
-        sequences_[name]=std::make_shared<portable::UiSequencePlayback>(std::move(definition));
+        loaded->initial.insert_or_assign(name,portable::UiSequencePlayback(std::move(definition)));
     });
+    catalog_=std::move(loaded);
+#ifdef PAL4_RGDS_SHARED_CATALOG
+    last={Rml::GetFileInterface(),asset_root_,catalog_};
+#endif
+}
+portable::UiSequencePlayback& Session::Sequence(const std::string& name)const{
+    if(auto it=sequences_.find(name);it!=sequences_.end())return *it->second;
+    if(!catalog_ || !catalog_->initial.contains(name))throw std::runtime_error("missing UI sequence: "+name);
+    // Controls in one session share a clock. Other sessions start at frame zero.
+    auto playback=std::make_shared<portable::UiSequencePlayback>(catalog_->initial.at(name));
+    return *sequences_.emplace(name,std::move(playback)).first->second;
 }
 Session::~Session() { CloseAll(); }
 std::shared_ptr<const portable::SourceFontMetrics> Session::SourceMetrics(std::string_view name,int size)const{
@@ -267,7 +297,7 @@ void Session::AdvanceTime(float seconds) {
         if(layer&&detail::SelectSequenceFrame(*layer,frame))return;
         if(detail::LayoutOwns(element,"image"))return;
         const auto& source=playback.Definition().frames.at(frame);
-        const auto& image=sprites_.at("set:"+source.imageset+" image:"+source.image);
+        const auto& image=catalog_->sprites.at("set:"+source.imageset+" image:"+source.image);
         if(std::string_view(layer_name)=="normal"){SetImage(key,name,image);return;}
         if(!layer){auto created=Document(key).CreateElement("img");created->SetClassNames("sprite hover");
             layer=element.InsertBefore(std::move(created),detail::OwnedContent(element));element.SetClass("has-hover",true);}
@@ -276,9 +306,7 @@ void Session::AdvanceTime(float seconds) {
     };
     const auto sequence=[&](Rml::Element& element,const char* attribute)->portable::UiSequencePlayback*{
         const auto name=element.GetAttribute<Rml::String>(attribute,"");if(name.empty())return nullptr;
-        const auto found=sequences_.find(name);
-        if(found==sequences_.end())throw std::runtime_error("missing UI sequence: "+name);
-        return found->second.get();
+        return &Sequence(name);
     };
     struct Hover {std::string key,name;Rml::Element* element;portable::UiSequencePlayback* playback;};
     std::vector<Hover> hover;
@@ -296,7 +324,7 @@ const portable::UiSequenceFrame* Session::HoverSequenceFrame(std::string_view pa
     const auto* element=pages_.at(std::string(page)).controls.at(std::string(control));
     const auto name=element->GetAttribute<Rml::String>("data-hover-sequence","");
     if(name.empty())return nullptr;
-    const auto& sequence=*sequences_.at(name);
+    const auto& sequence=Sequence(name);
     return &sequence.Definition().frames.at(sequence.FrameIndex());
 }
 std::vector<UiEvent> Session::DrainEvents() { return std::exchange(events_,{}); }

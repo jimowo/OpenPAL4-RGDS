@@ -10,7 +10,7 @@
 #include "landscape_review.h"
 #endif
 #include "vulkan_backend.h"
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS)
 #include "vulkan_scene_renderer.h"
 #endif
 #if defined(__SWITCH__)
@@ -108,6 +108,11 @@
 #include <RmlUi/Core.h>
 #include "../combat/combat_pointer_dispatch.h"
 #include "sdl_gamepad.h"
+#ifdef PAL4_RGDS
+#include "../../ports/linux/rgds/pointer.h"
+#include "../../ports/linux/rgds/map_panel.h"
+#include "../../ports/linux/rgds/panel_mode.h"
+#endif
 #ifdef __ANDROID__
 #include "android_gamepads.h"
 #include "android_virtual_pad.h"
@@ -416,6 +421,10 @@ int Run(const LaunchOptions& o,PlayerHost& host){
             presenter.Bind();InitializeChapterHost(h);h.tutorial_ui_available=true;h.capture_frame_traces=false;
             h.settings_store=std::make_unique<FileSettingsStore>(o.save_root/"pal4-port.set");
             h.settings=h.settings_store->Load();
+#ifdef PAL4_RGDS
+            if(!h.settings.reduce_distant_detail_override && std::getenv("PAL4_RGDS_REDUCED_DETAIL"))
+                h.settings.reduce_distant_detail_override=true;
+#endif
             h.settings.movie_flags=h.global_settings->Word(24u);
             VulkanHuarongModal puzzleModal(vulkanPlatform->UiContext(),uiAssets,uiReader,h.sliding_puzzle,
                 [&h](unsigned id){return h.interaction_text.at(id);});
@@ -634,10 +643,28 @@ int Run(const LaunchOptions& o,PlayerHost& host){
                 if(vulkanGameOver && vulkanGameOver->Active())
                     h.application_states->CombatComposition().States().LeaveForShutdown(0u);
             };
+#ifdef PAL4_RGDS
+            pal4::rgds::PanelMode panelMode;
+            pal4::rgds::MapPanel rgdsMap;
+#endif
             std::unique_ptr<LoadingView> loading;
             auto loading_time=Ticks();
             h.present_loading=[&](std::optional<float> progress){
-                if(!progress){loading.reset();return;}if(!loading){ui.SuspendDialogGraphics();
+                if(!progress){loading.reset();return;}
+#ifdef PAL4_RGDS
+                if(!loading){
+                    panelMode.reset();
+                    rgdsMap={};
+                    auto& panel=pal4::rgds::lowerPanel;
+                    panel.cancel();
+                    if(panel.pixels && !panel.showing){
+                        std::fprintf(stderr,"RGDS panel assistant loading\n");
+                        pal4::rgds::PanelArt::standby();
+                        panel.show(true);
+                    }
+                }
+#endif
+                if(!loading){ui.SuspendDialogGraphics();
                     loading=rmlViews.CreateLoadingView();
                     loading_time=Ticks();}
 #if defined(__SWITCH__)
@@ -661,6 +688,9 @@ int Run(const LaunchOptions& o,PlayerHost& host){
             AndroidGamepads controller;
 #else
             Controller controller;
+#ifdef PAL4_RGDS
+            pal4::rgds::Pointer rgdsPointer(window);
+#endif
 #endif
 #ifdef _WIN32
             if(testEquipmentPad){
@@ -852,6 +882,15 @@ int Run(const LaunchOptions& o,PlayerHost& host){
                 route_trace.open(o.logs/"route-inputs.jsonl",std::ios::trunc);
                 if(!route_trace)throw std::runtime_error("route trace unavailable");
             }
+            // RG DS QA: run combat on the same elapsed clock as the live game.
+            // Suppress automatic GPU readbacks only for this explicit benchmark.
+
+#ifdef PAL4_RGDS
+            const bool liveBattleTiming=o.hidden && o.test_realtime_route && o.test_combat_inputs &&
+                std::getenv("PAL4_RGDS_QA") && std::getenv("PAL4_RGDS_BATTLE_BENCH");
+#else
+            const bool liveBattleTiming=false;
+#endif
             const bool liveWaypointInput=o.hidden && o.load_slot>=0 && !o.save_root.empty() &&
                 !o.route_plan.empty() && std::getenv("PAL4_PC_LIVE_WAYPOINTS");
             const bool continuousCombatRoute=o.test_combat_normal &&
@@ -875,7 +914,7 @@ int Run(const LaunchOptions& o,PlayerHost& host){
 #endif
             auto previous=Ticks(),report=previous,begin=previous;unsigned frames{};float fps{};
             decltype(previous) longestFrameInterval{};
-            const bool logRoutePerformance=o.profile_frames || o.test_departure_from_save || o.test_chapter_story;
+            const bool logRoutePerformance=o.test_realtime_route || o.profile_frames || o.test_departure_from_save || o.test_chapter_story;
             const auto closeStorageOwners=[&]{
                 if(savePointOwner)savePointOwner->Close();
                 savePointOwner.reset();rmlSavePoint.reset();
@@ -1991,8 +2030,12 @@ int Run(const LaunchOptions& o,PlayerHost& host){
                             (o.test_stop_story>=0 || (o.test_loaded_story>=0 && !o.route_plan.empty())),normalHealingItem);
                     // Long CLI runs can keep the state trace without a GPU readback
                     // on every combat transition. Visual tests still capture by default.
-                    test_capture=test_capture || (combatChanged && !o.test_combat_trace_only && !o.test_chapter_story &&
+                    test_capture=test_capture || (combatChanged && !liveBattleTiming && !o.test_combat_trace_only && !o.test_chapter_story &&
                         (!departure_test || o.test_combat_inputs));
+                    if(liveBattleTiming && combatChanged)
+                        std::fprintf(stderr,"RGDS battle elapsed_ms=%llu state=%d assigned=%d phase=%u control=%d target=%d\n",
+                            static_cast<unsigned long long>(Ticks()-begin),state?int(*state):-1,int(assigned),
+                            unsigned(observed.system_phase),int(observed.control_started),int(observed.target_active));
                     if(combat_test->Done()){
                         if(combat_test->Success() && !testCombatWritebackLogged){
                             combat_test_log<<"{\"event\":\"battle_final_players\",\"players\":[";
@@ -2340,12 +2383,24 @@ int Run(const LaunchOptions& o,PlayerHost& host){
                 SDL_Event event;
 #ifdef __SWITCH__
                 taps.poll();
+#elif defined(PAL4_RGDS)
+                SDL_PumpEvents();
+                rgdsPointer.poll(window,{
+                    controller.Button(SDL_CONTROLLER_BUTTON_RIGHTSTICK,12),
+                    controller.Button(SDL_CONTROLLER_BUTTON_A,0),
+                    controller.Button(SDL_CONTROLLER_BUTTON_B,1),
+                    controller.Button(SDL_CONTROLLER_BUTTON_LEFTSHOULDER,4),
+                    controller.Button(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER,5),
+                    controller.Axis(SDL_CONTROLLER_AXIS_RIGHTX,2),
+                    controller.Axis(SDL_CONTROLLER_AXIS_RIGHTY,3)});
 #endif
                 while(
 #if defined(__ANDROID__) || defined(PAL4_IOS)
                     touchControls.PopPointer(event) ||
 #elif defined(__SWITCH__)
                     taps.pop(event) ||
+#elif defined(PAL4_RGDS)
+                    rgdsPointer.pop(event) ||
 #endif
                     SDL_PollEvent(&event)){
                     if(h.recovery){
@@ -3057,7 +3112,7 @@ int Run(const LaunchOptions& o,PlayerHost& host){
                 // while there is no frame available for a diagnostic screenshot.
                 const bool captureOnTimeout=o.test_visit_room.empty() && !testStore &&
                     o.test_seconds>0 && now-begin>=o.test_seconds*1000;
-                const bool fixedTestStep=(route && !o.test_realtime_route) || combat_test || o.test_q01_climb || (departure_test && !o.test_realtime_departure);
+                const bool fixedTestStep=(route && !o.test_realtime_route) || (combat_test && !liveBattleTiming) || o.test_q01_climb || (departure_test && !o.test_realtime_departure);
                 const auto frameElapsed=float(now-previous)/1000;
                 const auto dt=fixedTestStep?.017f:std::min(.15f,frameElapsed);
                 if(logRoutePerformance)longestFrameInterval=std::max(longestFrameInterval,now-previous);
@@ -3158,6 +3213,9 @@ int Run(const LaunchOptions& o,PlayerHost& host){
                 }
 #endif
                 auto pad=controller.Sample();
+#ifdef PAL4_RGDS
+                if(rgdsPointer.active())pad={};
+#endif
 #ifdef _WIN32
                 if(testEquipmentPad && (pad.confirm.pressed || pad.cancel.pressed || pad.secondary.pressed ||
                    pad.previous_category.pressed || pad.next_category.pressed || pad.up || pad.down || pad.left || pad.right))
@@ -3396,6 +3454,32 @@ int Run(const LaunchOptions& o,PlayerHost& host){
                 }
                 const bool gamepadFreeSceneInput=GamepadPolicy::field_shortcuts && freeSceneInput && controller.Active();
                 int shortcutPage=-1;
+#ifdef PAL4_RGDS
+                const bool showLowerMap=freeSceneInput && !trade_input && !statusModalInput &&
+                    !jigsawModal.Visible() && h.scene_ui.hud_visible &&
+                    !ChapterTextWindowView(h).visible && !rgdsPointer.active() && !rgdsPointer.touching();
+                unsigned lowerMask=0;
+                if(showLowerMap && retainedSceneFrame && rmlSystem && rmlSystemViews &&
+                   h.game_services && h.game_services->open_system_ui){
+                    for(int i:pal4::rgds::Lower::pages)
+                        if(rmlSystemViews->Enabled(i+1))
+                            lowerMask|=1u<<i;
+                }
+                const bool interactive=system_input || combat_input || trade_input || help_input ||
+                    statusModalInput || save_point_input || world_map_input || story_choice_input ||
+                    choice_input || ui.TutorialVisible() || jigsawModal.Visible() ||
+                    (h.dialog && h.dialog->View().visible) || (started && ChapterTextWindowView(h).visible);
+                const bool manualMirror=rgdsPointer.active() || rgdsPointer.touching();
+                const bool assistant=panelMode.assistant(started,showLowerMap,manualMirror,interactive);
+                if(pal4::rgds::lowerPanel.pixels && assistant!=pal4::rgds::lowerPanel.showing)
+                    std::fprintf(stderr,"RGDS panel %s started=%d fieldFrames=%u manual=%d interactive=%d\n",
+                        assistant?"assistant":"mirror",started,panelMode.fieldFrames,manualMirror,interactive);
+                shortcutPage=rgdsMap.update(assistant,showLowerMap?h.minimap.get():nullptr,
+                                            lowerMask,SDL_GetTicks());
+#ifdef PAL4_RGDS_POINTER_REPLAY
+#include "../../ports/linux/rgds/menu_replay.inc"
+#endif
+#endif
                 bool shortcutMap=false;
 #ifdef __ANDROID__
                 shortcutPage=customPad.TakePage();
@@ -3426,9 +3510,7 @@ int Run(const LaunchOptions& o,PlayerHost& host){
                         else if(pad_down && !previous_down)page=3;
                         else if(pad_left && !previous_left)page=1;
                         else if(pad_right && !previous_right)page=2;
-                        constexpr std::array<unsigned,7> permissions{8,9,10,11,0,13,14};
-                        if(page>=0 && rmlSystemViews->CanOpenPage(unsigned(page)+1u) &&
-                           h.game_entries.Get(permissions[unsigned(page)]).value_or(0)!=0)
+                        if(page>=0 && rmlSystemViews && rmlSystemViews->Enabled(unsigned(page)+1u))
                             h.game_services->open_system_ui(page);
                     }
                 }
@@ -3909,8 +3991,13 @@ int Run(const LaunchOptions& o,PlayerHost& host){
                     && !choice_input && !story_choice_input && !world_map_input && !save_point_input
                     ));
 #if PAL4_MODERN_GAMEPAD
+#ifdef PAL4_RGDS
+                if(!rgdsPointer.active())
+#endif
+                {
                 const auto camera=ModernGamepadCameraDelta(controller.Axis(SDL_CONTROLLER_AXIS_RIGHTX,2),-controller.Axis(SDL_CONTROLLER_AXIS_RIGHTY,3),dt);
                 h.camera_yaw_input+=camera[0];h.camera_pitch_input+=camera[1];
+                }
 #endif
                 const int direction=ix<-.5f||iy>.5f?-1:ix>.5f||iy<-.5f?1:0;
                 const int menuVertical=pad.MenuVertical(iy);
@@ -4887,7 +4974,7 @@ int Run(const LaunchOptions& o,PlayerHost& host){
                             if(event.duration_ms>=.25)
                                 h.trace<<' '<<event.name.data()<<'='<<event.duration_ms;
                         }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(PAL4_RGDS)
                         const auto raster=pal4::vulkan::VulkanAtomicMetrics(vulkanPlatform->Backend());
                         const auto dff=pal4::vulkan::LastVulkanDffCullStats();
                         const auto bsp=pal4::vulkan::LastVulkanBspCullStats();
@@ -5015,9 +5102,11 @@ int Run(const LaunchOptions& o,PlayerHost& host){
                        (!o.test_system_load || testSystemLoadDone) && (o.test_system_save_slot<0 || testSystemSaveDone)) ||
                        now-begin>=(o.test_seconds+60)*1000)running=false;
                 }
+#ifndef PAL4_RGDS
                 if(
                     settingsPlatform->Vsync()
                 )SDL_Delay(1);
+#endif
                 }catch(const FrameDeferred&){
                     // Return to SDL for pause/restore and window resize events.
                     // Do not turn a missed acquire into a failed game session.

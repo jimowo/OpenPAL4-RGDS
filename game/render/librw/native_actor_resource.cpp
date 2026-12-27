@@ -236,6 +236,9 @@ struct NativeActorResource::Impl final : portable::ActorTimeSource {
     std::shared_ptr<const std::vector<std::uint8_t>> animationBytes;
     std::shared_ptr<rw::Animation> animation;
     std::map<std::weak_ptr<const std::vector<std::uint8_t>>,std::weak_ptr<rw::Animation>,std::owner_less<>> animationCache;
+#ifdef PAL4_RGDS_ANIMATION_CACHE
+    std::shared_ptr<rw::Animation> previousTarget;
+#endif
     std::shared_ptr<rw::Animation> AnimationResource(const portable::AnimationClip& clip){
         Check(originalHierarchy && clip.original_bytes && std::isfinite(clip.duration)&&clip.duration>0,"native actor: original animation absent");
         for(auto it=animationCache.begin();it!=animationCache.end();)
@@ -983,6 +986,11 @@ portable::ActorPoseResult NativeActorResource::ApplyAnimationEvent(const portabl
         auto loaded=owner.AnimationResource(*event.clip);
         if(event.interpolator==Role::target){
             Check(h->interpolator->setCurrentAnim(loaded.get()),"native actor: target animation selection rejected");
+#ifdef PAL4_RGDS_ANIMATION_CACHE
+            // Keep only the previous small target for rapid walk/run switches.
+            if(owner.animation!=loaded)
+                owner.previousTarget=owner.animationBytes && owner.animationBytes->size()<=256*1024 ? owner.animation : nullptr;
+#endif
             owner.animation=std::move(loaded);owner.animationBytes=event.clip->original_bytes;
         }else{
             BlendSource next;next.Load(*event.clip,h,std::move(loaded));

@@ -29,6 +29,9 @@ Rename this file to lodepng.cpp to use it for C++, or to lodepng.c to use it for
 */
 
 #include "lodepng.h"
+#ifdef LODEPNG_RGDS_ZLIB
+#include <dlfcn.h>
+#endif
 
 #ifdef LODEPNG_COMPILE_DISK
 #include <limits.h> /* LONG_MAX */
@@ -2227,6 +2230,26 @@ static unsigned zlib_decompress(unsigned char** out, size_t* outsize, size_t exp
       if(lodepng_addofls(*outsize, expected_size) || !ucvector_resize(&v, *outsize + expected_size)) return 83; /*alloc faile*/
       v.size = *outsize;
     }
+#ifdef LODEPNG_RGDS_ZLIB
+    /* RG DS modification: only accelerate ordinary IDAT with a known size.
+       Keep the built-in path for custom settings and malformed streams. */
+    if(expected_size && !*outsize && !settings->custom_inflate &&
+       !settings->ignore_adler32 && !settings->ignore_nlen &&
+       (!settings->max_output_size || expected_size <= settings->max_output_size)) {
+      using Inflate = int (*)(unsigned char*, unsigned long*, const unsigned char*, unsigned long*);
+      static const Inflate inflate_exact = []() -> Inflate {
+        void* handle = dlopen("libz.so.1", RTLD_LAZY | RTLD_LOCAL);
+        return handle ? reinterpret_cast<Inflate>(dlsym(handle, "uncompress2")) : nullptr;
+      }();
+      unsigned long written = expected_size, consumed = insize;
+      if(inflate_exact && inflate_exact(v.data, &written, in, &consumed) == 0 &&
+         written == expected_size && consumed == insize) {
+        *out = v.data;
+        *outsize = written;
+        return 0;
+      }
+    }
+#endif
     error = lodepng_zlib_decompressv(&v, in, insize, settings);
     *out = v.data;
     *outsize = v.size;

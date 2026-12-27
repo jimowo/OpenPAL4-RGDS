@@ -158,7 +158,42 @@ struct SceneMinimap::Impl final:pal4::IMinimapFileRuntime,pal4::IMinimapGridEffe
         player.valid=true;player.grid_x=x;player.grid_y=y;player.left=std::bit_cast<std::int32_t>(player_icon.ReadDword(0x24));player.top=std::bit_cast<std::int32_t>(player_icon.ReadDword(0x28));++player_updates;
     }
     void CopyThreeDwords(std::uint32_t object,const std::array<std::uint32_t,3>& data) override{Require(object==2,"invalid minimap player direction");(void)pal4::MinimapIconObject::CopyTriplet(player_icon,data);for(unsigned i=0;i<3;++i)player.direction_bits[i]=player_icon.ReadDword(0x38+i*4);}
-    bool ApplyRadius(std::uint32_t handle,std::int32_t x,std::int32_t y) override{++reveal_calls;return Grid(handle).grid.ApplyRadius(x,y,*this)!=0;}
+    bool ApplyRadius(std::uint32_t handle,std::int32_t x,std::int32_t y) override{
+        ++reveal_calls;
+#ifdef PAL4_RGDS_MINIMAP
+        // Same half-open brush and opacity conversion as MinimapGridState.
+        // Resolve writable storage once, outside the pixel loop.
+        auto& image=Grid(handle).image;
+        const int w=int(image.width),h=int(image.height);
+        if(x<0 || y<0 || x>=w || y>=h)return false;
+        static const auto brush=[]{
+            std::array<std::uint8_t,3600> result{};
+            for(int j=-30;j<30;++j)for(int i=-30;i<30;++i){
+                const auto d=std::sqrt(float(i*i+j*j));
+                if(d<=30.f)result[(j+30)*60+i+30]=d<=20.f?253:
+                    Integer((1.0-(static_cast<double>(d)-20.0)*0.1)*253.0);
+            }
+            return result;
+        }();
+        auto& pixels=image.rgba.Edit();
+        Require(pixels.size()==std::size_t(w)*h*4,"invalid minimap layer");
+        bool changed=false;
+        for(int j=std::max(-30,-y);j<std::min(30,h-y);++j){
+            auto* row=pixels.data()+((y+j)*w+x)*4+3;
+            const auto* mask=brush.data()+(j+30)*60+30;
+            for(int i=std::max(-30,-x);i<std::min(30,w-x);++i){
+                auto& a=row[i*4];
+                if(a<mask[i]){a=mask[i];changed=true;}
+            }
+        }
+        auto& center=pixels[(y*w+x)*4+3];
+        changed|=center!=254;
+        center=254;
+        return changed;
+#else
+        return Grid(handle).grid.ApplyRadius(x,y,*this)!=0;
+#endif
+    }
     bool UpdateTexturePosition(std::uint32_t texture,std::int32_t x,std::int32_t y) override{Require(texture==kViewportTexture,"invalid viewport state identity");return viewport_state.UpdatePosition(x,y);}
     void RefreshTexture(std::uint32_t texture) override{Require(texture==kViewportTexture,"invalid viewport refresh identity");(void)viewport_state.RefreshFromGrid(*this);viewport_state.CommitRaster(*this);}
     std::uint32_t GridField12(std::uint32_t grid) override{(void)Grid(grid);return 32;}

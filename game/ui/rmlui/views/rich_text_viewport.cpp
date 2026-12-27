@@ -107,6 +107,20 @@ struct RichTextViewport::Impl {
         }
         lines_=LayoutRichText(DecodeDialogUtf8(source),normal_,bold_,wrapping_?text_width:std::numeric_limits<float>::max(),p_.format_for_sc,resolve,p_.color,[this](std::string_view name)->const DialogFontMetrics&{return Named(name);});
         float y=p_.line_space;snapshot_.content_height=0;text_width_=0;std::string markup;
+        auto& document=session_.Document(page_);
+        auto body=document.CreateElement("div");
+#ifdef PAL4_RGDS_RICH_RUNS
+        // Parse authored image fragments only. Attach text nodes in source
+        // order without serializing every glyph's style and parsing it back.
+        auto appendImages=[&]{
+            if(markup.empty())return;
+            auto fragment=document.CreateElement("div");
+            fragment->SetInnerRML(markup);
+            while(auto* child=fragment->GetFirstChild())
+                body->AppendChild(fragment->RemoveChild(child));
+            markup.clear();
+        };
+#endif
         for(const auto& line:lines_){float x=0;std::string plain;
             for(const auto& run:line.runs){
                 if(run.image){const auto image=ResolveTutorialImage(assets_,run.image->set,run.image->name);const float w=run.width*line.height/run.height;
@@ -121,14 +135,71 @@ struct RichTextViewport::Impl {
                     const auto& metrics=run.font.empty()?(run.bold?bold_:normal_):Named(run.font);const auto text=EncodeDialogUtf8(run.text);plain+=text;
                     auto family=run.font.empty()?(run.bold?std::string("pal4-systembold"):family_):"pal4-"+run.font;std::transform(family.begin(),family.end(),family.begin(),[](unsigned char c){return char(std::tolower(c));});
                     const auto size=run.font.empty()?(run.bold?bold_size_:int(std::lround(p_.font_size))):named_fonts_.at(run.font).second;
+#ifdef PAL4_RGDS_RICH_RUNS
+                    appendImages();
+                    // Tutorial fragments in a run share a baseline and style.
+                    // Keep their authored positions independent of font advances.
+                    const bool sharedStyle=page_=="text-window" && control_=="EditInfo";
+                    Rml::Element* span=nullptr;
+                    auto appendText=[&](float left,const std::string& value){
+                        auto fragment=document.CreateTextNode(value);
+                        if(sharedStyle){
+                            fragment->SetAttribute("pal4-run-x",left);
+                            if(span){span->AppendChild(std::move(fragment));return;}
+                        }
+                        using Id=Rml::PropertyId;
+                        auto node=document.CreateElement("span");
+                        node->SetProperty(Id::Position,Rml::Style::Position::Absolute);
+                        node->SetProperty(Id::Display,Rml::Style::Display::Block);
+                        node->SetProperty(Id::WhiteSpace,Rml::Style::WhiteSpace::Pre);
+                        node->SetProperty(Id::Left,{sharedStyle?0.f:left,Rml::Unit::DP});
+                        node->SetProperty(Id::Top,{float(y+line.height-metrics.line_spacing-1),Rml::Unit::DP});
+                        node->SetProperty(Id::LineHeight,{float(metrics.line_spacing),Rml::Unit::DP});
+                        node->SetProperty(Id::FontSize,{float(size),Rml::Unit::DP});
+                        node->SetProperty(Id::FontFamily,{family,Rml::Unit::STRING});
+                        const auto c=run.color.value_or(p_.color);
+                        node->SetProperty(Id::Color,{Rml::Colourb((c>>16)&255,(c>>8)&255,c&255,c>>24),Rml::Unit::COLOUR});
+                        node->AppendChild(std::move(fragment));
+                        span=node.get();
+                        body->AppendChild(std::move(node));
+                    };
+#else
                     const auto span=[&](float left,std::string_view value){return "<span style=\"position:absolute;display:block;white-space:pre;left:"+std::to_string(left)+"dp;top:"+std::to_string(y+line.height-metrics.line_spacing-1)+"dp;line-height:"+std::to_string(metrics.line_spacing)+"dp;font-size:"+std::to_string(size)+"dp;font-family:"+family+";color:"+Colour(run.color.value_or(p_.color))+";\">"+EscapeText(value)+"</span>";};
+                    auto appendText=[&](float at,const std::string& value){markup+=span(at,value);};
+#endif
                     const auto source_name=run.font.empty()?(run.bold?std::string("systemBold"):metrics_font_):run.font;
                     if(const auto source=source_fonts_.find(source_name);source!=source_fonts_.end()){
+#ifdef PAL4_RGDS_RICH_RUNS
+                        // The body disables kerning. Only share a span while every
+                        // glyph origin stays within half a pixel of its authored position.
+                        const float scale=edit.GetContext()->GetDensityIndependentPixelRatio();
+                        auto* engine=Rml::GetFontEngineInterface();
+                        const auto face=engine->GetFontFaceHandle(family,Rml::Style::FontStyle::Normal,Rml::Style::FontWeight::Normal,int(size*scale));
+                        const Rml::String language="zh";
+                        const Rml::TextShapingContext shaping{language,Rml::Style::Direction::Auto,Rml::Style::FontKerning::None,0};
+                        std::string group;
+                        float advance{},left{},pixels{};
+                        auto flush=[&]{if(!group.empty()){appendText(x+left,group);group.clear();}};
+                        for(const auto code:run.text){
+                            if(!source->second->glyphs.contains(code))continue;
+                            const auto glyph=EncodeDialogUtf8(std::u32string(1,code));
+                            const float step=source->second->Advance(code);
+                            const bool simple=face && ((code>=0x4e00 && code<=0x9fff) || (code>32 && code<127));
+                            if(!simple || std::abs((advance-left)*scale-pixels)>0.5f)flush();
+                            if(group.empty()){left=advance;pixels=0;}
+                            group+=glyph;
+                            advance+=step;
+                            if(simple)pixels+=float(engine->GetStringWidth(face,glyph,shaping));
+                            else flush();
+                        }
+                        flush();
+#else
                         float advance{};for(const auto code:run.text){
                             if(source->second->glyphs.contains(code))markup+=span(x+advance,EncodeDialogUtf8(std::u32string(1,code)));
                             advance+=source->second->Advance(code);
                         }
-                    }else markup+=span(x,text);
+#endif
+                    }else appendText(x,text);
                     x+=run.width;
                 }
             }
@@ -138,7 +209,12 @@ struct RichTextViewport::Impl {
         // Absolute glyph runs do not contribute to RmlUi's scroll overflow.
         // Force the viewport clip even when its flow content reports no overflow.
         auto clip=session_.Document(page_).CreateElement("div");clip->SetAttribute("style",Box(0,0,text_width,height)+"overflow:hidden;clip:always;pointer-events:none;");
-        auto body=session_.Document(page_).CreateElement("div");body->SetAttribute("style",Box(0,0,text_width,std::max(height,snapshot_.content_height))+"font-kerning:none;");body->SetInnerRML(markup);
+        body->SetAttribute("style",Box(0,0,text_width,std::max(height,snapshot_.content_height))+"font-kerning:none;");
+#ifdef PAL4_RGDS_RICH_RUNS
+        appendImages();
+#else
+        body->SetInnerRML(markup);
+#endif
         body_=clip->AppendChild(std::move(body));edit.AppendChild(std::move(clip));
         if(!p_.vertical_scroll)return;
         const float button=Geometry().button;

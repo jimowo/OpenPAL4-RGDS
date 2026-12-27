@@ -11,7 +11,7 @@ struct GamepadPolicy {
     static bool ShowVirtualPad(bool available,bool active,bool force) {
         return available && (force || !active);
     }
-#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_IOS)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_IOS) || defined(PAL4_RGDS)
     static constexpr bool field_shortcuts=true;
     static constexpr bool hold_confirm_to_jump=true;
 #else

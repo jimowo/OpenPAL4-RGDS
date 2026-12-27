@@ -1,3 +1,6 @@
+#ifdef PAL4_RGDS_WORLD_JOB
+#include <future>
+#endif
 #include "ui/game/minimap.h"
 #include "core/base/frame_profile.h"
 #include "core/scripting/script_world_effects.h"
@@ -41,6 +44,36 @@
 #include <map>
 #include <sstream>
 namespace pal4::portable {
+std::vector<std::uint8_t> ReadChapterScript(const ChapterHost& host,std::string_view member){
+    const auto path=ResolveOriginalPath(host.game_data+"/script.cpk");
+#ifdef PAL4_RGDS_WORLD_JOB
+    // PackageReader borrows its stream. Never share a seek cursor across workers.
+    struct Archive {
+        std::filesystem::path path;
+        std::filesystem::file_time_type modified;
+        std::uintmax_t size;
+        std::ifstream stream;
+        PackageReader reader;
+        std::vector<std::uint8_t> music;
+        Archive(const std::filesystem::path& p,std::filesystem::file_time_type t,std::uintmax_t n)
+            :path(p),modified(t),size(n),stream(p,std::ios::binary),reader(stream){}
+    };
+    static thread_local std::unique_ptr<Archive> archive;
+    const auto modified=std::filesystem::last_write_time(path);
+    const auto size=std::filesystem::file_size(path);
+    if(!archive || archive->path!=path || archive->modified!=modified ||
+       archive->size!=size || !archive->stream.good())
+        archive=std::make_unique<Archive>(path,modified,size);
+    if(member!="music.csb")return archive->reader.Read(member);
+    // Cache only the script bytes. The selector still runs against live globals.
+    if(archive->music.empty())archive->music=archive->reader.Read(member);
+    return archive->music;
+#else
+    std::ifstream input(path,std::ios::binary);
+    if(!input)throw std::runtime_error("cannot open original script.cpk");
+    return PackageReader(input).Read(member);
+#endif
+}
 using Clock=std::chrono::steady_clock;
 namespace {
 const char* StateName(ScriptState state){return ScriptStateName(state);}
@@ -1701,10 +1734,7 @@ void InitializeChapterGameSession(ChapterHost& session) {
            session.application_states->CurrentStateId()!=1u || session.story_choice.View().visible)
             throw std::logic_error("WorldMap requires the current Scene and its own modal frame");
         if(session.world_map_script.empty()){
-            std::ifstream stream(ResolveOriginalPath(session.game_data+"/script.cpk"),std::ios::binary);
-            if(!stream)throw std::runtime_error("cannot open original WorldMap script.cpk");
-            PackageReader package(stream);
-            session.world_map_script=package.Read("worldMap.csb");
+            session.world_map_script=ReadChapterScript(session,"worldMap.csb");
         }
         session.world_map.Open(request.token,session.arena->description.world,
             session.game_globals,session.world_map_script);
@@ -1792,9 +1822,7 @@ void InitializeChapterGameSession(ChapterHost& session) {
         session.time_script->Terminate();
     };
     {
-        std::ifstream input(ResolveOriginalPath(session.game_data+"/script.cpk"),std::ios::binary);
-        if(!input)throw std::runtime_error("原始脚本包缺失："+session.game_data+"/script.cpk");
-        PackageReader package(input);const auto bytes=package.Read("script.csb");session.game->LoadCsb("script",bytes,DecodeGbk);
+        const auto bytes=ReadChapterScript(session,"script.csb");session.game->LoadCsb("script",bytes,DecodeGbk);
         session.trace<<"original CSB loaded module=script member=script.csb bytes="<<bytes.size()<<std::endl;
     }
     session.game_modules.insert("script");
@@ -1818,9 +1846,7 @@ void EnsureEffectResources(ChapterHost& session);
 namespace {
 void LoadWorldScript(ChapterHost& session,std::string_view world) {
     const auto& bytes=session.game_script_bytes.Load(world,[&session](std::string_view name) {
-        std::ifstream input(ResolveOriginalPath(session.game_data+"/script.cpk"),std::ios::binary);
-        if(!input)throw std::runtime_error("cannot open original script.cpk");
-        PackageReader package(input);return package.Read(std::string(name)+".csb");
+        return ReadChapterScript(session,std::string(name)+".csb");
     });
     if(session.game_modules.contains(std::string(world)))return;
     session.game->LoadCsb(world,bytes,DecodeGbk);
@@ -1917,17 +1943,42 @@ void LoadChapterArenaCommand(ChapterHost& session,ArenaLoadCommand load,
         present_loading(0.f);
         diagnostics.Phase("resource-read");
         const auto& runtime_scene=command->resource.empty()?command->scene:command->resource;
+        // The worker never touches the live archive readers, caches or the
+        // session. Its future also joins on exceptional exits from the loader.
+#ifdef PAL4_RGDS_WORLD_JOB
+        const bool overlap_world=session.arena && !saved_scene;
+        std::future<Scene> world_job;
+        if(overlap_world)world_job=std::async(std::launch::async | std::launch::deferred,
+            [root=session.game_data,world=command->world,scene=command->scene]{
+                ArenaSource source(root);
+                return source.ReadOriginalWorld(world,scene);
+            });
+        auto load_world=[&]{return overlap_world?world_job.get():session.arena_source->ReadOriginalWorld(command->world,command->scene);};
+#else
+        constexpr bool overlap_world=false;
+        auto load_world=[&]{return session.arena_source->ReadOriginalWorld(command->world,command->scene);};
+#endif
+        std::function<Actor(const SceneNpc&)> worker_npc;
+#ifdef PAL4_RGDS_WORLD_JOB
+        if(overlap_world){
+            auto reader=std::make_shared<ArenaSource>(session.game_data);
+            worker_npc=[reader](const SceneNpc& npc){
+                return reader->ReadOriginalActorResource("gamedata\\PALActor\\"+npc.resource+"\\",npc.resource,{},true);
+            };
+        }
+#endif
         auto next=std::make_unique<ArenaResources>(LoadArenaResources(command->world,command->scene,[&](std::string_view name) {
             return session.arena_source->Read(name);
         },[&] {return session.arena_source->ReadOriginalCollision(command->world,command->scene);},true,[&](const SceneGob& gob,const auto& actor_dff){
             return session.arena_source->ReadOriginalObjectCollision(gob,actor_dff);
         },[&]{return session.arena_source->ReadOriginalDescription(command->world,runtime_scene,session.original_scenes,command->scene);},
           [&](std::string_view kind){return session.arena_source->ReadOriginalEnvironment(command->world,command->scene,kind);},
-          [&]{return session.arena_source->ReadOriginalWorld(command->world,command->scene);},
+          load_world,
           [&](const SceneNpc& npc){return session.arena_source->ReadOriginalActorResource("gamedata\\PALActor\\"+npc.resource+"\\",npc.resource,{},true);},
           [&](const SceneGob& gob){return session.arena_source->ReadOriginalActorResource(gob.resource_directory,gob.model,
               gob.type==8?std::string_view{}:std::string_view(gob.variant),true);},
-          [&](std::string_view member){return session.arena_source->ReadSceneMember(member);},runtime_scene));
+          [&](std::string_view member){return session.arena_source->ReadSceneMember(member);},runtime_scene,overlap_world,worker_npc));
+        worker_npc={};
         present_loading(.4f); // The complete original resource phase has returned.
         diagnostics.Phase("gameplay-prepare");
         PrepareArenaGameplayOwners(session,*next,command->generation);
@@ -1960,6 +2011,11 @@ void LoadChapterArenaCommand(ChapterHost& session,ArenaLoadCommand load,
         session.collision={};session.camera.Fit(next->world);
         // Type2 is a dungeon: the shared original519310 selection preserves
         // its current leader; it still enters/binds the actual player below.
+#ifdef PAL4_RGDS_WORLD_JOB
+        // Draw actual progress once the scene graphics are bound, and again
+        // when all object/NPC sources have been checked.
+        if(overlap_world)present_loading(.60f);
+#endif
         diagnostics.Phase("player-resource");
         session.players.PrepareSceneTransition(command->world,command->scene,next->description.type,
             [&session](bool enabled){session.controller.SetSceneMode(enabled);},
@@ -2081,6 +2137,9 @@ void LoadChapterArenaCommand(ChapterHost& session,ArenaLoadCommand load,
             session.minimap_absence_verified=!presence.scene_minimap && !presence.world_minimap;
             session.trace<<"minimap original package absence verified="<<session.minimap_absence_verified<<std::endl;
         }
+#ifdef PAL4_RGDS_WORLD_JOB
+        if(overlap_world)present_loading(.84f);
+#endif
         diagnostics.Phase("scene-owners.collision-and-bindings");
         session.scene_collision=std::make_unique<SceneCollision>([&session](auto resource,bool entering,auto previous){
             if(session.scene_objects && session.scene_objects->DispatchObstacleCollision(resource,entering))return;

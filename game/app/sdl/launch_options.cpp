@@ -446,7 +446,7 @@ LaunchOptions ParseLaunchOptions(int argc,char** argv,const PlayerHost& host){
        (!o.test_route_camera_scene.empty() && !o.test_route_camera_relative) ||
        (o.test_departure_from_save && (o.load_slot<0 || o.test_chapter_story || o.departure_waypoints.empty())) ||
        (o.test_departure_tail && !o.test_departure_from_save) ||
-       (o.test_realtime_route && (!o.hidden || o.route_plan.empty() || !o.profile_frames)) ||
+       (o.test_realtime_route && (!o.hidden || o.route_plan.empty())) ||
        (o.test_realtime_departure && !o.test_departure_from_save) ||
        (o.test_departure_dwell_seconds && (!o.hidden || o.departure_waypoints.empty() ||
         o.test_departure_dwell_seconds>300u)) ||

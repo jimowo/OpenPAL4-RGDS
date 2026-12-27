@@ -1,6 +1,9 @@
 #include "media/media.h"
 #include "media/audio/background_music_player.h"
 #include "core/base/gbk.h"
+#ifdef PAL4_RGDS_CSB_MUSIC
+#include "core/scripting/csb_execution.h"
+#endif
 #include <algorithm>
 #include <cctype>
 #include <bit>
@@ -59,10 +62,22 @@ public:
         entry_=std::string(name);return 1;
     }
     bool ExecuteInterpreter(std::uint32_t,pal4::BackgroundMusicPlayer& player) override {
+#ifdef PAL4_RGDS_CSB_MUSIC
+        // This entry always receives original CSB. Use the same legacy backend
+        // as ScriptSession without registering the unused source compiler API.
+        auto module=std::make_shared<const CsbModule>(ReadCsb(bytes_));
+        auto storage=std::make_shared<CsbModuleState>();
+        CsbExecution::InitializeModule(module,globals_,*this,DecodeGbk,storage);
+        const auto* entry=module->Find(entry_);
+        if(!entry || !entry->parameters.empty() || entry->result.token!=69)return false;
+        player_=&player;
+        CsbExecution script(module,entry_,globals_,*this,DecodeGbk,storage);
+#else
         ScriptSession script(globals_,*this);script.LoadCsb("music",bytes_,DecodeGbk);
         const auto declaration="void "+entry_+"()";
         if(!script.HasFunction("music",declaration))return false;
         player_=&player;script.Start("music",declaration);
+#endif
         const auto state=script.Execute();player_=nullptr;
         if(state!=ScriptState::finished)throw std::runtime_error("scene music initializer failed: "+script.Error());
         return false;

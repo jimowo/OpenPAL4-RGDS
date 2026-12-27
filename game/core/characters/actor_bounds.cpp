@@ -6,6 +6,7 @@
 #include <limits>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 
 namespace pal4::portable {
@@ -125,6 +126,27 @@ std::optional<ActorLocalBox> ActorBindBox(const Actor& actor,bool direct){
 }
 std::optional<std::array<float,4>> ActorBindSphere(const Actor& actor,bool direct,std::vector<ActorSphereTrace>* trace,const ActorBoundsMath* math) {
     if(actor.atomic_spheres.empty())return {};
+    // Free movement, interaction and camera systems can query the same
+    // bind sphere several times per frame. Compare all inputs, never actor
+    // addresses, so a replacement or a modified pose invalidates the result.
+    struct LastSphere {
+        std::vector<ActorFrame> frames;
+        std::vector<ActorAtomicSphere> spheres;
+        std::array<float,4> result;
+        bool matches(const Actor& source) const {
+            if(frames.size()!=source.frames.size() || spheres.size()!=source.atomic_spheres.size())return false;
+            static_assert(sizeof(ActorFrame)==sizeof(Matrix)+sizeof(std::int32_t));
+            if(std::memcmp(frames.data(),source.frames.data(),frames.size()*sizeof(ActorFrame)))return false;
+            for(std::size_t i=0;i<spheres.size();++i){
+                const auto& a=spheres[i];const auto& b=source.atomic_spheres[i];
+                if(a.frame!=b.frame || a.absent!=b.absent || std::memcmp(a.sphere.data(),b.sphere.data(),sizeof(a.sphere)))return false;
+            }
+            return true;
+        }
+    };
+    static thread_local LastSphere cached;
+    const bool eligible=!direct && !trace && !math && actor.frames.size()<=512 && actor.atomic_spheres.size()<=256;
+    if(eligible && cached.matches(actor))return cached.result;
     Require(!actor.frames.empty());const PortableBoundsMath fallback;BoundsRuntime runtime(actor,math?*math:fallback);std::uint32_t initial=1;if(trace)trace->clear();
     for(const auto& atomic:actor.atomic_spheres) {
         if(atomic.absent)continue;
@@ -136,6 +158,7 @@ std::optional<std::array<float,4>> ActorBindSphere(const Actor& actor,bool direc
     if(initial)return {};
     for(float v:runtime.result)Require(std::isfinite(v));
     Require(runtime.result[3]>=0);
+    if(eligible)cached=LastSphere{actor.frames,actor.atomic_spheres,runtime.result};
     return runtime.result;
 }
 } // namespace pal4::portable

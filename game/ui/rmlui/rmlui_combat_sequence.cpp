@@ -1,3 +1,4 @@
+#include "ui/rmlui/views/control_page_group.h"
 #include "rmlui_combat_sequence.h"
 
 #include "core/characters/actor_manager_player_status_texts.h"
@@ -81,6 +82,9 @@ public:
         std::map<std::string,portable::UiImage,std::less<>>& images,
         const NativeCombatSequence& actors,std::uint32_t mode)
         :view_(view),assets_(assets),images_(images),actors_(actors),mode_(mode) {
+#ifdef PAL4_RGDS_STATIC_MESH
+        if(rmlui::TryCombatRailBounds(view_,bounds_))return;
+#endif
         constexpr std::string_view rail="StaticActionSequence";
         const auto width=view_.Rectangle(rail)[2];
         // CombatMainWindow.rml puts the rail and its icons in the same

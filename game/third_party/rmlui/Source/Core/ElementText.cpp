@@ -171,7 +171,13 @@ void ElementText::OnRender()
 		generated_decoration = decoration_property;
 	}
 
-	const Vector2f translation = GetAbsoluteOffset();
+	Vector2f translation = GetAbsoluteOffset();
+#ifdef PAL4_RGDS_TEXT_OFFSET
+	// Text fragments positioned by the original tutorial layout use the
+	// shared span's origin. Round only at submission, like ordinary text.
+	if (const auto* left = GetAttribute("pal4-run-x"))
+		translation.x = GetParentNode()->GetAbsoluteOffset().x + left->Get<float>() * GetContext()->GetDensityIndependentPixelRatio();
+#endif
 
 	bool render = true;
 

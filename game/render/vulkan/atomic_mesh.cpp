@@ -2,6 +2,7 @@
 #include "native_skin_template.h"
 #include "skin_palette.h"
 #include <bit>
+#include <atomic>
 #include <cstring>
 #include <rw.h>
 #include <limits>
@@ -246,6 +247,10 @@ bool PrepareNativeSkin(const ScopedNativeSkin& source,SkinRows& rows){
         for(auto& v:prepared.vertices)for(auto& uv:v.uv)
             if(!std::isfinite(uv)){uv=0.f;++cache.repairedUvs;}
         mesh=std::move(prepared);
+#ifdef PAL4_RGDS_STATIC_MESH
+        static std::atomic<std::uint64_t> serial{1};
+        cache.generation=serial.fetch_add(1,std::memory_order_relaxed);
+#endif
         return true;
     }
     if(mesh.batches.size()!=header->numMeshes)return false;

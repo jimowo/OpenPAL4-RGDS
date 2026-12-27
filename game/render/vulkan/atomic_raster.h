@@ -22,6 +22,7 @@ class ScopedSceneRasterState final {
 public:
     explicit ScopedSceneRasterState(bool enabled) noexcept;
     ~ScopedSceneRasterState();
+    static std::uint64_t Current() noexcept;
     ScopedSceneRasterState(const ScopedSceneRasterState&)=delete;
     ScopedSceneRasterState& operator=(const ScopedSceneRasterState&)=delete;
 private:std::uint64_t previous_{};bool enabled_{};
@@ -43,6 +44,9 @@ public:
     void SetProfiling(bool enabled);
     AtomicRasterMetrics Metrics() const noexcept;
     void PrepareShaders();
+#ifdef PAL4_RGDS_STATIC_MESH
+    void WarmSceneTexture(rw::Texture*);
+#endif
 #ifdef __SWITCH__
     // Called once with an idle device before preparing static scene resources.
     void BeginStaticPreparation();

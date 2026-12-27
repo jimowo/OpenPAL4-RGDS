@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "core/scene/collision_surface.h"
 #include "core/scene/collision_tree_storage.h"
 #include "core/scene/face_point_projection.h"
@@ -10,6 +11,49 @@
 namespace pal4::portable {
 namespace {
 pal4::D3dTriangleVector3 Vector(Point3 p){for(float x:p)if(!std::isfinite(x))throw std::invalid_argument("non-finite collision surface point");return {p[0],p[1],p[2]};}
+#ifdef PAL4_RGDS_INDEX_NEIGHBORS
+// The original linker compares exact finite coordinates. Index the possible
+// first endpoints only, then keep its face order, edge order and tie handling.
+void LinkIndexed(std::vector<D3dTriangleFaceState>& faces){
+    struct Entry { std::array<float,3> point; std::uint32_t face; };
+    auto vertex=[](const D3dTriangleFaceState& face,unsigned corner){
+        const unsigned pos=28u+12u*corner;
+        return std::array<float,3>{D3dTriangleFace::FloatAt(face,pos),
+            D3dTriangleFace::FloatAt(face,pos+4),D3dTriangleFace::FloatAt(face,pos+8)};
+    };
+    std::vector<Entry> entries;
+    entries.reserve(3*faces.size());
+    for(std::uint32_t i=0;i<faces.size();++i)
+        for(unsigned v=0;v<3;++v)entries.push_back({vertex(faces[i],v),i});
+    std::sort(entries.begin(),entries.end(),[](const Entry& a,const Entry& b){return a.point<b.point;});
+    std::vector<std::uint32_t> candidates;
+    for(std::uint32_t i=0;i<faces.size();++i){
+        auto& face=faces[i];
+        candidates.clear();
+        std::array<D3dTriangleVector3,3> points;
+        for(unsigned v=0;v<3;++v){
+            const auto point=vertex(face,v);
+            points[v]={point[0],point[1],point[2]};
+            if(D3dTriangleFace::Neighbor(face,v))continue;
+            auto it=std::lower_bound(entries.begin(),entries.end(),point,
+                [](const Entry& entry,const auto& key){return entry.point<key;});
+            for(;it!=entries.end() && it->point==point;++it)
+                if(it->face!=i)candidates.push_back(it->face);
+        }
+        std::sort(candidates.begin(),candidates.end());
+        candidates.erase(std::unique(candidates.begin(),candidates.end()),candidates.end());
+        for(auto j:candidates){
+            for(unsigned edge=0;edge<3;++edge){
+                if(D3dTriangleFace::Neighbor(face,edge))continue;
+                if(D3dTriangleFace::LinkNeighbor(faces[j],points[edge],points[(edge+1)%3],i+1)){
+                    (void)D3dTriangleFace::SetNeighbor(face,edge,j+1);
+                    break;
+                }
+            }
+        }
+    }
+}
+#endif
 struct FaceTrace final:pal4::ID3dTriangleTraceRuntime {
     std::uint32_t Classify(pal4::D3dTriangleFaceState& face,std::uint32_t offset,const pal4::D3dTriangleVector2& point,float threshold) override {
         pal4::D3dLine2State edge{};auto* bytes=reinterpret_cast<std::byte*>(&face)+offset;std::memcpy(&edge,bytes,sizeof(edge));
@@ -95,7 +139,11 @@ std::uint32_t CollisionSurface::Snap(Point3& point) {
 }
 void CollisionSurface::EnableNavigation() {
     if(impl_->navigation)return;
+#ifdef PAL4_RGDS_INDEX_NEIGHBORS
+    LinkIndexed(impl_->faces);
+#else
     (void)pal4::CollisionTreeStorage::LinkFaceNeighbors(impl_->tree,*impl_);
+#endif
     for(const auto& face:impl_->faces)for(unsigned edge=0;edge<3;++edge)if(pal4::D3dTriangleFace::Neighbor(face,edge))++impl_->linked;
     impl_->candidates.resize(impl_->faces.size());impl_->tree.words[8]=impl_->tree.words[9]=0x1000000;
     impl_->tree.words[10]=0x1000000+static_cast<unsigned>(impl_->faces.size())*8;impl_->navigation=true;

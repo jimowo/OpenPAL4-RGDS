@@ -82,9 +82,7 @@ struct ChapterCombatSoundEvents::Impl final : ICombatEndSoundRuntime {
     void FadeInSpecialMusic(std::uint32_t,std::uint32_t id,float seconds,std::uint32_t mode) override {host.game_media->PlaySpecialMusic(Text(id),seconds,mode!=0);}
     void RestoreNormalMusic(std::uint32_t,std::uint32_t id) override {
         if(!host.arena)throw std::logic_error("Combat music requires Scene arena");
-        std::ifstream input(portable::ResolveOriginalPath(host.game_data+"/script.cpk"),std::ios::binary);
-        if(!input)throw std::runtime_error("Combat music script package is missing");
-        portable::PackageReader package(input);const auto bytes=package.Read("music.csb");
+        const auto bytes=portable::ReadChapterScript(host,"music.csb");
         host.game_media->StartCombatMusic(Text(id),host.arena->description.scene,host.game_globals,bytes);
     }
     std::uint32_t CreateText(std::string_view value) override {if(next>=0x100000u)throw std::overflow_error("Combat sound text tokens exhausted");const auto id=0xef000000u+next++*16u;texts.emplace(id,value);return id;}

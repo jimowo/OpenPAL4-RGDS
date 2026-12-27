@@ -9,6 +9,8 @@
 #include "effect_pixel_center.h"
 #if defined(__SWITCH__) || defined(__ANDROID__)
 #include "atomic_clip_visibility.h"
+#endif
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
 #include "core/base/frame_profile.h"
 #endif
 #ifdef __SWITCH__
@@ -30,7 +32,29 @@ struct SkinRun {
     AtomicMesh mesh;
     SkinRows rows;
     std::vector<AtomicRaster::SkinTransform> transforms;
-    void Reset() noexcept {
+#ifdef PAL4_RGDS_STATIC_MESH
+    // Only immutable bind vertices and rebased indices survive a flush.
+    // Materials, transforms and the bone rows are always rebuilt.
+    struct Block {
+        std::vector<AtomicVertex> vertices;
+        std::vector<std::uint32_t> indices;
+        std::vector<std::uint64_t> parts;
+    };
+    std::array<Block,4> recent;
+    Block* reuse{};
+    std::size_t matched{},vertexCount{},indexCount{};
+#endif
+    void Reset(bool submitted=false) noexcept {
+#ifdef PAL4_RGDS_STATIC_MESH
+        if(reuse){
+            if(submitted && !mesh.vertices.empty() && matched==reuse->parts.size() && mesh.vertices.size()==vertexCount && mesh.indices.size()==indexCount){
+                mesh.vertices.swap(reuse->vertices);
+                mesh.indices.swap(reuse->indices);
+            }else reuse->parts.clear();
+        }
+        reuse=nullptr;
+        matched=vertexCount=indexCount=0;
+#endif
         transforms.clear();
         rows.clear();
         mesh.vertices.clear();mesh.indices.clear();mesh.batches.clear();
@@ -38,30 +62,67 @@ struct SkinRun {
     }
     void Flush(){
         if(!raster)return;
+#ifdef PAL4_RGDS_STATIC_MESH
+        if(reuse){
+            mesh.vertices.resize(vertexCount);
+            mesh.indices.resize(indexCount);
+            reuse->parts.resize(matched);
+        }
+#endif
         raster->DrawSkinRanges(mesh,transforms,rows);
-        Reset();
+        Reset(true);
     }
     void Append(AtomicRaster& target,const AtomicMesh& part,const std::array<float,16>& mvp,
-                const SkinRows& palette,bool reducedDetail){
+                const SkinRows& palette,bool reducedDetail,[[maybe_unused]] std::uint64_t generation){
         if(std::none_of(part.batches.begin(),part.batches.end(),[](const auto& b){return b.indexCount!=0;}))return;
         if(raster!=&target ||
            rows.empty()!=palette.empty() || rows.size()+palette.size()>3u*65536u ||
+#ifdef PAL4_RGDS_STATIC_MESH
+           vertexCount+part.vertices.size()>16384 || indexCount+part.indices.size()>65536)
+#else
            mesh.vertices.size()+part.vertices.size()>16384 || mesh.indices.size()+part.indices.size()>65536)
+#endif
             Flush();
         raster=&target;
         if(transforms.empty() || std::memcmp(transforms.back().mvp.data(),mvp.data(),sizeof(float)*16)!=0)
             transforms.push_back({mesh.batches.size(),mvp});
+#ifdef PAL4_RGDS_STATIC_MESH
+        if(!vertexCount && generation && !palette.empty()){
+            reuse=&recent[generation%recent.size()];
+            mesh.vertices.swap(reuse->vertices);
+            mesh.indices.swap(reuse->indices);
+        }
+        const auto base=static_cast<std::uint32_t>(vertexCount);
+        const auto start=static_cast<std::uint32_t>(indexCount);
+        const bool hit=reuse && generation && matched<reuse->parts.size() &&
+            reuse->parts[matched]==generation;
+        if(reuse && !hit){
+            mesh.vertices.resize(vertexCount);
+            mesh.indices.resize(indexCount);
+            reuse->parts.resize(matched);
+            if(generation)reuse->parts.push_back(generation);
+            else {reuse->parts.clear();reuse=nullptr;}
+        }
+        if(reuse)++matched;
+        vertexCount+=part.vertices.size();
+        indexCount+=part.indices.size();
+#else
+        constexpr bool hit=false;
         const auto base=static_cast<std::uint32_t>(mesh.vertices.size());
         const auto start=static_cast<std::uint32_t>(mesh.indices.size());
-        mesh.vertices.insert(mesh.vertices.end(),part.vertices.begin(),part.vertices.end());
+#endif
+        if(!hit)mesh.vertices.insert(mesh.vertices.end(),part.vertices.begin(),part.vertices.end());
         if(!palette.empty()){
             const auto first=static_cast<std::uint32_t>(rows.size()/3);
-            if(first)for(std::size_t v=base;v<mesh.vertices.size();++v)
+            if(!hit && first)for(std::size_t v=base;v<mesh.vertices.size();++v)
                 for(auto& pair:mesh.vertices[v].lightUv)
                     pair=std::bit_cast<float>(std::bit_cast<std::uint32_t>(pair)+first*65537u);
             rows.insert(rows.end(),palette.begin(),palette.end());
         }
-        for(auto index:part.indices)mesh.indices.push_back(base+index);
+        if(!hit){
+            mesh.indices.resize(start+part.indices.size());
+            for(std::size_t i=0;i<part.indices.size();++i)mesh.indices[start+i]=base+part.indices[i];
+        }
         for(auto batch:part.batches)if(batch.indexCount){
             batch.firstIndex+=start;
             // Smooth quality: resolve the solid layer then the soft edges of
@@ -156,7 +217,7 @@ rw::vulkan::AtomicSubmission AtomicSubmission::Callback() noexcept {
     return {this, &AtomicSubmission::Submit};
 }
 
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
 bool AtomicSubmission::TrySubmitCachedScene(rw::Atomic& atomic,const std::shared_ptr<void>& lease,const void* key,std::size_t mesh,
                                            const std::array<std::uint8_t,4>& color){
     if(!rw::engine || !key || !rw::engine->vulkanSubmission.hostContext ||
@@ -185,6 +246,12 @@ bool AtomicSubmission::TrySubmitCachedScene(rw::Atomic& atomic,const std::shared
 #endif
 
 void AtomicSubmission::PrepareFrame(){
+#ifdef PAL4_RGDS_STATIC_MESH
+    // Camera and frame are fixed for a synchronous scene submission range.
+    const auto scope=ScopedSceneRasterState::Current();
+    if(scope && preparedScope_==scope)return;
+    preparedScope_=0;
+#endif
     if (device_) {
         const auto frame=device_->info().framesBegun;
         if (!frame) throw std::logic_error("Vulkan atomic requires an active frame");
@@ -192,7 +259,7 @@ void AtomicSubmission::PrepareFrame(){
             raster_.Begin();
             preparedFrame_=frame;
             {
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
                 portable::profile::Scope timing("vulkan.static.cpu_collect");
                 if(staticLeaseTracker_.RemoveExpired())
 #endif
@@ -206,6 +273,9 @@ void AtomicSubmission::PrepareFrame(){
         SetViewProjection(CurrentViewProjection(*device_));
     }
     if (!hasViewProjection_) throw std::logic_error("Vulkan view-projection is not set");
+#ifdef PAL4_RGDS_STATIC_MESH
+    preparedScope_=scope;
+#endif
 }
 
 void AtomicSubmission::Submit(void* context, rw::Atomic* atomic, rw::vulkan::AtomicPipeline pipeline) {
@@ -222,7 +292,7 @@ void AtomicSubmission::Submit(void* context, rw::Atomic* atomic, rw::vulkan::Ato
         auto [entry,created]=self.staticMeshes_.try_emplace(key);
         if(!created && staticKey)++self.staticDffCacheHits_;
         if(created){try{
-#if defined(__SWITCH__) || defined(__ANDROID__)
+#if defined(__SWITCH__) || defined(__ANDROID__) || defined(PAL4_RGDS_STATIC_MESH)
             self.staticLeaseTracker_.Track(lease);
 #endif
             entry->second.lease=lease;entry->second.mesh=CopyStaticAtomic(*atomic);
@@ -249,7 +319,15 @@ void AtomicSubmission::Submit(void* context, rw::Atomic* atomic, rw::vulkan::Ato
             const bool profiling=portable::profile::active;const auto started=profiling?portable::profile::Now():0.0;
 #endif
             self.skinRows_.clear();
-            const bool gpu=currentSkinRun && !ScopedAtomicLightmap::current_.texture && !ScopedAtomicLightmap::current_.sky && !self.effectViewport_[0];
+#ifdef PAL4_RGDS_STATIC_MESH
+            // Single, immediate native draws can use the same bone palette as
+            // queued runs, without moving the draw across a callback boundary.
+            const bool canSkin=currentSkinRun || (ScopedNativeSkin::Current(*atomic) &&
+                !ScopedAtomicAmbient::Active() && self.device_ && !IsShadowMaskPass(*self.device_));
+#else
+            const bool canSkin=currentSkinRun!=nullptr;
+#endif
+            const bool gpu=canSkin && !ScopedAtomicLightmap::current_.texture && !ScopedAtomicLightmap::current_.sky && !self.effectViewport_[0];
             if(gpu && !ScopedAtomicAmbient::Active()){
                 if(const auto* source=ScopedNativeSkin::Current(*atomic);
                    source && PrepareNativeSkin(*source,self.skinRows_)){
@@ -320,11 +398,20 @@ void AtomicSubmission::DrawMesh(AtomicMesh& mesh,const void* key,const std::shar
     if(currentSkinRun){
         if(skin && mesh.vertices.size()<=4096 && !mesh.indices.empty() &&
            mesh.indices.size()<=16384 && !effectViewport_[0] && !lightState.sky){
-            currentSkinRun->Append(raster_,mesh,mvp,skinRows_,reduceDetail_);
+            const auto* source=ScopedNativeSkin::Active();
+            currentSkinRun->Append(raster_,mesh,mvp,skinRows_,reduceDetail_,
+                source && &source->storage.mesh==&mesh?source->storage.generation:0);
             return;
         }
         currentSkinRun->Flush();
     }
+#ifdef PAL4_RGDS_STATIC_MESH
+    if(skin && !skinRows_.empty() && !mesh.indices.empty()){
+        const AtomicRaster::SkinTransform transform{0,mvp};
+        raster_.DrawSkinRanges(mesh,{&transform,1},skinRows_);
+        return;
+    }
+#endif
     if(key)raster_.DrawStatic(mesh,mvp,key,lease);else raster_.Draw(mesh,mvp);
 }
 }

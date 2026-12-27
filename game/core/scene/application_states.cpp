@@ -1,3 +1,7 @@
+#ifdef PAL4_RGDS_WORLD_JOB
+#include "core/base/low_memory.h"
+#include "core/combat/combat_world_resources.h"
+#endif
 #include "core/scene/application_states.h"
 #include "core/effects/frame_deferred.h"
 #include "core/combat/combat_scene_update.h"
@@ -378,7 +382,23 @@ struct ChapterApplicationStates::Impl final {
         return true;
     }
 
+#ifdef PAL4_RGDS_WORLD_JOB
+    unsigned prefetchCountdown{};
+    void WarmCombatWorld(){
+        static const bool enabled=std::getenv("PAL4_RGDS_PANEL") && !LowMemoryMode();
+        if(!enabled || !host.arena || !host.floor_attributes)return;
+        if(prefetchCountdown){--prefetchCountdown;return;}
+        prefetchCountdown=59;
+        const auto area=ResolveCombatArea(host.combat_areas,host.arena->description.world,
+            static_cast<std::int32_t>(host.floor_attributes->CurrentAlpha()),
+            static_cast<std::int32_t>(host.floor_attributes->FallbackAlpha()));
+        if(!area.empty())PrefetchCombatWorld(host.game_data,area);
+    }
+#endif
     void DrawSceneFrame() {
+#ifdef PAL4_RGDS_WORLD_JOB
+        WarmCombatWorld();
+#endif
         if (!active_render_request || !active_render_request->view_projection ||
             !active_render_request->readback)
             throw std::logic_error("PALIV_SCENE render has no borrowed platform frame");

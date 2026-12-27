@@ -7,6 +7,7 @@
 #include "core/math/native_game_vector_math.h"
 #include "core/scene/game_world_material_operations.h"
 #include <bit>
+
 #include <cmath>
 #include <array>
 #include <cstdint>
@@ -79,8 +80,15 @@ public:
     PagedWords memory;
 #endif
     std::vector<Matrix> transforms;
+    const Matrix* boundWorld{};
+    bool boundPose{};
     std::array<float,3> camera{};
     std::vector<DrawAppearance> draws;
+    std::vector<std::size_t> visibleDraws;
+    void ResetVisibility(){
+        for(auto i:visibleDraws)draws[i].visible=false;
+        visibleDraws.clear();
+    }
     unsigned frames{},callbacks{},culled{},faded{};
 #if PAL4_DISTANCE_TRACE
     struct Event {char kind;unsigned address,value;};
@@ -188,7 +196,7 @@ public:
         const auto index=(atomic-atomic_base)/128;
         const auto& render_bindings=*this->bindings;
         for(const auto i:atomic_draws.at(index)) {
-            auto& draw=draws[i];draw.visible=true;
+            auto& draw=draws[i];if(!draw.visible)visibleDraws.push_back(i);draw.visible=true;
             const auto slot=render_bindings.draws[i].material_slot;
             const auto geometry=render_bindings.atomics[index].geometry;
             draw.modulate_material=(ReadWord(Geometry(geometry)+8)&0x40u)!=0;
@@ -204,6 +212,7 @@ public:
     }
     void Bind(const ClumpDistanceSource& value) {
         Bind(value.bindings,value.atomic_spheres,value.world_frames.size());
+        boundWorld=value.world_frames.data();
     }
     void Bind(const ActorRenderBindings& data,std::span<const ActorAtomicSphere> bounds,std::size_t source_frame_count) {
         bindings=&data;spheres=bounds;frame_count=source_frame_count;const auto& render_bindings=data;
@@ -265,9 +274,16 @@ void AtomicDistanceInstance::BeginWorldFrame(std::span<const Matrix> frames,std:
     r.events.clear();
 #endif
     for(auto v:camera)Require(std::isfinite(v),"invalid distance camera");
-    for(const auto& frame:frames)for(auto v:frame)Require(std::isfinite(v),"invalid distance pose");
-    r.transforms.assign(frames.begin(),frames.end());r.camera=camera;r.direct_atomics=false;
-    for(auto& draw:r.draws)draw.visible=false;
+    // The immutable ClumpDistanceSource is owned by the world binding.
+    // Dynamic actor matrices and caller-supplied overrides are never cached.
+    const bool bound=r.boundWorld && frames.data()==r.boundWorld;
+    if(!bound || !r.boundPose || r.direct_atomics){
+        for(const auto& frame:frames)for(auto v:frame)Require(std::isfinite(v),"invalid distance pose");
+        r.transforms.assign(frames.begin(),frames.end());
+    }
+    r.boundPose=bound;
+    r.camera=camera;r.direct_atomics=false;
+    r.ResetVisibility();
     r.callbacks=r.culled=r.faded=0;++r.frames;
 }
 namespace {
@@ -305,7 +321,7 @@ void AtomicDistanceInstance::BeginAtomicFrame(){
     r.events.clear();
 #endif
     r.transforms.resize(r.frame_count);r.direct_atomics=true;
-    for(auto& draw:r.draws)draw.visible=false;
+    r.ResetVisibility();
     r.callbacks=r.culled=r.faded=0;++r.frames;
 }
 std::span<const DrawAppearance> AtomicDistanceInstance::EvaluateAtomic(const ActorAtomicContext& context){

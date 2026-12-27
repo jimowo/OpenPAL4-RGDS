@@ -1,4 +1,5 @@
 #include "original_font_source.h"
+#include "control_page_group.h"
 #include "ui/rmlui/mobile_ui.h"
 #include "ui/rmlui/views/viewport.h"
 #include "ui/rmlui/views/control_page_view.h"
@@ -161,6 +162,7 @@ class ControlPage final:public portable::ControlPageView,public std::enable_shar
     }
     portable::UiImage SourceImage(const std::string& ref){const auto split=ref.find(" image:");if(!ref.starts_with("set:")||split==ref.npos)throw std::runtime_error("invalid source control image");return portable::ResolveTutorialImage(assets_,ref.substr(4,split-4),ref.substr(split+7));}
     void ReadSource(){const auto bytes=assets_.Read("layouts/"+layout_+".xml");TiXmlDocument xml;xml.Parse(std::string(bytes.begin(),bytes.end()).c_str());if(xml.Error()||!xml.RootElement())throw std::runtime_error("control page source XML");
+        std::vector<std::string> panelNames;
         std::function<void(const TiXmlElement*)> visit=[&](const TiXmlElement* node){for(;node;node=node->NextSiblingElement("Window")){
             const auto* name=node->Attribute("Name");const auto* type=node->Attribute("Type");
             if(name&&type){std::map<std::string,std::string> properties;for(const auto* p=node->FirstChildElement("Property");p;p=p->NextSiblingElement("Property"))if(p->Attribute("Name")&&p->Attribute("Value"))properties[p->Attribute("Name")]=p->Attribute("Value");
@@ -170,7 +172,7 @@ class ControlPage final:public portable::ControlPageView,public std::enable_shar
                 if(root_sizing_==RootSizing::source_maximum&&node->Parent()==xml.RootElement())if(const auto it=properties.find("UnifiedMaxSize");it!=properties.end()){
                     limited_root_=name;root_maximum_=detail::ParseSourceRootMaximum(it->second);
                 }
-                if(std::string_view(type).ends_with("FormatEditbox"))panels_[name]=portable::PrepareTextPanelPresentation(assets_,"layouts/"+layout_+".xml",name);
+                if(std::string_view(type).ends_with("FormatEditbox"))panelNames.emplace_back(name);
                 if(std::string_view(type).ends_with("MultiLineEditbox"))plain_text_.insert(name);
                 if(const auto area=properties.find("UnifiedAreaRect");area!=properties.end()&&node->Parent()!=xml.RootElement()){
                     SourceArea source{name,node->Parent()->ToElement()->Attribute("Name"),{}};
@@ -204,6 +206,7 @@ class ControlPage final:public portable::ControlPageView,public std::enable_shar
                 if(properties["PreciseHitTest"]=="True"){const char* keys[]{"olNormalImage","olHighlightImage","olDisabledImage","olPushedImage"};auto& p=precise_[name];for(unsigned i=0;i<4;++i)p.images[i]=SourceImage(properties.at(keys[i]));}
             }visit(node->FirstChildElement("Window"));
         }};visit(xml.RootElement()->FirstChildElement("Window"));
+        panels_=portable::PrepareTextPanels(assets_,bytes,panelNames);
     }
     void Image(const std::string& name,const char* state,const std::string& uri){auto& e=E(name);auto* image=e.QuerySelector(std::string(".")+state);
         if(detail::LayoutOwns(e,"image"))return;
@@ -316,7 +319,9 @@ class ControlPage final:public portable::ControlPageView,public std::enable_shar
 
     // Transparent document bodies must not occlude sibling HUD documents.
     // Source controls and explicit blockers opt into pointer input.
-    void Open(){if(state_.document_open)return;const auto size=context_.GetDimensions();session_.Resize(size.x,size.y);session_.Open("controls",root_+"/layouts/"+layout_+".rml");session_.Document("controls").SetProperty("pointer-events","none");state_.document_open=true;session_.SetPageVisible("controls",false);
+    Rml::Vector2i railViewport_{};
+    std::array<float,3> railBounds_{};
+    void Open(){if(state_.document_open)return;railViewport_={};const auto size=context_.GetDimensions();session_.Resize(size.x,size.y);session_.Open("controls",root_+"/layouts/"+layout_+".rml");session_.Document("controls").SetProperty("pointer-events","none");state_.document_open=true;session_.SetPageVisible("controls",false);
         if(layout_=="TradeWindow" || layout_=="SmithWindow")
             UpgradeViewport(session_.Document("controls"),layout_=="SmithWindow");
         if(root_maximum_&&!state_.controls[limited_root_].size && !(detail::LayoutOwns(E(limited_root_),"width")&&detail::LayoutOwns(E(limited_root_),"height"))){auto& element=E(limited_root_);auto* parent=element.GetParentNode();if(!parent)throw std::runtime_error("source root parent missing");
@@ -454,7 +459,27 @@ public:
     void SetImageFormatting(std::string_view n,unsigned horizontal,unsigned vertical)override{if(horizontal>3||vertical>3)throw std::invalid_argument("source image formatting");auto& c=state_.controls[std::string(n)];c.image_format=std::array{horizontal,vertical};if(state_.document_open)FormatImage(std::string(n),c);}
     void SetSequence(std::string_view n,std::string_view sequence)override{auto& c=state_.controls[std::string(n)];c.sequence=sequence;if(state_.document_open)E(n).SetAttribute("data-sequence",std::string(sequence));}
     void SetImageColour(std::string_view n,std::array<float,4> value)override{for(const auto channel:value)if(!std::isfinite(channel)||channel<0||channel>1)throw std::invalid_argument("control image colour");auto& c=state_.controls[std::string(n)];c.image_colour=value;if(state_.document_open)Apply(std::string(n),c);}
-    void SetButtonImages(std::string_view n,const std::array<portable::UiImage,4>& images)override{auto& c=state_.controls[std::string(n)];std::array<std::string,4> uris;for(unsigned i=0;i<4;++i)uris[i]=OriginalImageUri(images[i]);c.button_images=std::move(uris);c.button_image_overrides={};if(state_.document_open){Apply(std::string(n),c);RefreshColours();}}
+    void SetButtonImages(std::string_view n,const std::array<portable::UiImage,4>& images)override{auto& c=state_.controls[std::string(n)];std::array<std::string,4> uris;for(unsigned i=0;i<4;++i)uris[i]=OriginalImageUri(images[i]);
+#ifdef PAL4_RGDS_RUN_ICON
+        // Once the four sprites exist, changing the movement mode affects
+        // their sources only. Keep the current hover/pressed visibility.
+        if(n=="BtnRun" && state_.document_open && c.button_images){
+            auto& button=E(std::string(n));
+            if(!detail::LayoutOwns(button,"image")){
+                std::array<Rml::Element*,4> sprite{button.QuerySelector(".normal"),button.QuerySelector(".hover"),
+                                                  button.QuerySelector(".disabled"),button.QuerySelector(".pressed")};
+                if(std::all_of(sprite.begin(),sprite.end(),[](auto* p){return p!=nullptr;})){
+                    for(unsigned i=0;i<4;++i)sprite[i]->SetAttribute("src",uris[i]);
+                    c.button_images=std::move(uris);
+                    c.button_image_overrides={};
+                    return;
+                }
+            }
+        }
+#endif
+        c.button_images=std::move(uris);c.button_image_overrides={};
+        if(state_.document_open){Apply(std::string(n),c);RefreshColours();}
+    }
     void SetButtonImage(std::string_view n,unsigned state,const portable::UiImage& image)override{if(state>=4)throw std::out_of_range("source button image state");auto& c=state_.controls[std::string(n)];c.button_image_overrides[state]=OriginalImageUri(image);if(state_.document_open){Apply(std::string(n),c);RefreshColours();}}
     void SetTextColour(std::string_view n,std::uint32_t colour)override{auto& c=state_.controls[std::string(n)];std::array<std::uint32_t,4> values;values.fill(colour);c.text_colours=values;if(state_.document_open)Apply(std::string(n),c);}
     void CopyNormalToHoverTextColour(std::string_view n)override{auto& c=state_.controls[std::string(n)];auto colours=c.text_colours.value_or(source_colours_.at(std::string(n)));colours[1]=colours[0];c.text_colours=colours;if(state_.document_open)Apply(std::string(n),c);}
@@ -491,7 +516,40 @@ public:
     void SetListScroll(std::string_view n,float v)override{Open();lists_.at(std::string(n))->SetScroll(v);}
     void ScrollListRow(std::string_view n,unsigned row,bool top)override{Open();lists_.at(std::string(n))->ScrollRow(row,top);}
     void SetFileImage(std::string_view n,std::optional<std::string> path)override{if(!path){SetImage(n,{});return;}auto bytes=assets_.Read(*path);lodepng::State png;unsigned w{},h{};if(lodepng_inspect(&w,&h,&png,bytes.data(),bytes.size())||!w||!h||w>4096||h>4096)throw std::runtime_error("source control PNG dimensions");SetImage(n,portable::UiImage{*path,0,0,int(w),int(h),float(w),float(h)});}
-    void Update(float elapsed)override{if(!std::isfinite(elapsed)||elapsed<0)throw std::invalid_argument("control page time");if(!Presented())return;const auto s=context_.GetDimensions();session_.Resize(s.x,s.y);session_.AdvanceTime(elapsed);const auto lists=lists_;for(const auto& [name,list]:lists){if(!Presented())return;list->Update(elapsed);if(!Presented())return;list->Build();}context_.Update();}
+    bool CombatRailBounds(std::array<float,3>& out){
+        if(!Presented() || layout_!="CombatMainWindow")return false;
+        const auto size=context_.GetDimensions();
+        if(size.x<=0 || size.y<=0)return false;
+        // The authored rail is fixed for this document and viewport.
+        // Actor progress and icon visibility are still refreshed each tick.
+        if(railViewport_!=size){
+            constexpr std::string_view rail="StaticActionSequence";
+            const auto width=Rectangle(rail)[2];
+            const auto position=RelativePosition(rail),parent=ParentSize(rail);
+            const float x=position[0]*parent[0],y=position[1]*parent[1];
+            railBounds_={x-10.f,y-15.f,x+width-55.f};
+            railViewport_=size;
+        }
+        out=railBounds_;
+        return true;
+    }
+    Rml::Context* SimpleContext(){
+        // A held quantity button can dispatch an event and close another page.
+        // Keep that case on the normal path with its per-page lifetime checks.
+        return !lists_.empty() && quantity_repeat_ ? nullptr : &context_;
+    }
+    void AdvanceGroupedPage(float elapsed){
+        AdvancePage(elapsed);
+        // ControlListViewport::Update only drives quantity auto-repeat.
+        // Build dirty rows before the shared layout pass, including first open.
+        for(auto& [name,list]:lists_)list->Build();
+    }
+    void AdvancePage(float elapsed){
+        const auto size=context_.GetDimensions();
+        session_.Resize(size.x,size.y);
+        session_.AdvanceTime(elapsed);
+    }
+    void Update(float elapsed)override{if(!std::isfinite(elapsed)||elapsed<0)throw std::invalid_argument("control page time");if(!Presented())return;AdvancePage(elapsed);const auto lists=lists_;for(const auto& [name,list]:lists){if(!Presented())return;list->Update(elapsed);if(!Presented())return;list->Build();}context_.Update();}
     void Draw(float elapsed)override{if(Presented()){Update(elapsed);context_.Render();}}
     void PointerMove(float x,float y)override{if(!Presented())return;if(!std::isfinite(x)||!std::isfinite(y))throw std::invalid_argument("control page pointer");x_=x;y_=y;
         if(frame_input_.Active()){
@@ -566,6 +624,25 @@ public:
     }
     void Scroll(float v)override{if(!Presented())return;const auto hit=Hit();if(auto i=lists_.find(hit);i!=lists_.end()&&IsEnabled(hit)&&IsVisible(hit,true)){i->second->Scroll(v);return;}if(auto i=rich_.find(hit);i!=rich_.end()&&IsEnabled(hit)&&IsVisible(hit,true)){i->second->Scroll(v);return;}if(plain_text_.contains(hit)){auto& e=E(hit);e.SetScrollTop(std::max(0.f,e.GetScrollTop()-v*60.f));}}
 };
+}
+bool TryCombatRailBounds(portable::ControlPageView& view,std::array<float,3>& out){
+    auto* page=dynamic_cast<ControlPage*>(&view);
+    return page && page->CombatRailBounds(out);
+}
+bool DrawSimplePagesTogether(std::span<portable::ControlPageView* const> pages,float elapsed){
+    Rml::Context* context=nullptr;
+    for(auto* view:pages){
+        auto* page=dynamic_cast<ControlPage*>(view);
+        if(!page || !page->Presented() || !page->SimpleContext())return false;
+        if(context && context!=page->SimpleContext())return false;
+        context=page->SimpleContext();
+    }
+    if(!context)return false;
+    if(!std::isfinite(elapsed)||elapsed<0)throw std::invalid_argument("control page time");
+    for(auto* view:pages)static_cast<ControlPage*>(view)->AdvanceGroupedPage(elapsed);
+    context->Update();
+    context->Render();
+    return true;
 }
 std::shared_ptr<portable::ControlPageView> CreateControlPageView(Rml::Context& c,std::string root,portable::UiReader reader,std::string layout,std::function<void()> activated,RootSizing sizing){return std::make_shared<ControlPage>(c,std::move(root),std::move(reader),std::move(layout),std::move(activated),sizing);}
 void SetControlPageRootTopDocked(portable::ControlPageView& view,bool top){

@@ -9,6 +9,9 @@
 
 namespace pal4::portable {
 class ArenaSource;
+#ifdef PAL4_RGDS_WORLD_JOB
+void PrefetchCombatWorld(const std::filesystem::path&,const std::string&) noexcept;
+#endif
 
 // Loads the original CombatWorld/<area>.cpk BSP into the portable Scene model.
 // game_data is the directory containing database.cpk and PALWorld/.

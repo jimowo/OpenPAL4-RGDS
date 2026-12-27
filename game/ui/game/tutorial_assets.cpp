@@ -13,7 +13,8 @@ namespace {
 void Require(bool v,const char* message){if(!v)throw std::runtime_error(message);}
 std::string Attr(const TiXmlElement& e,const char* name){const auto* s=e.Attribute(name);Require(s,"missing tutorial XML attribute");return s;}
 std::string Property(const TiXmlElement& e,const char* name,bool required=true){for(const auto* p=e.FirstChildElement("Property");p;p=p->NextSiblingElement("Property"))if(Attr(*p,"Name")==name)return Attr(*p,"Value");Require(!required,"missing tutorial layout property");return {};}
-void Xml(DialogAssets& assets,std::string_view member,TiXmlDocument& doc){const auto b=assets.Read(member);Require(b.size()<=2*1024*1024 && std::find(b.begin(),b.end(),0)==b.end(),"invalid tutorial XML length/NUL");doc.Parse(std::string(b.begin(),b.end()).c_str(),nullptr,TIXML_ENCODING_LEGACY);Require(!doc.Error() && doc.RootElement(),"invalid tutorial XML");}
+void ParseXml(const std::vector<std::uint8_t>& b,TiXmlDocument& doc){Require(b.size()<=2*1024*1024 && std::find(b.begin(),b.end(),0)==b.end(),"invalid tutorial XML length/NUL");doc.Parse(std::string(b.begin(),b.end()).c_str(),nullptr,TIXML_ENCODING_LEGACY);Require(!doc.Error() && doc.RootElement(),"invalid tutorial XML");}
+void Xml(DialogAssets& assets,std::string_view member,TiXmlDocument& doc){ParseXml(assets.Read(member),doc);}
 std::string Imageset(std::string_view name){
     if(name=="jingquedianji0")return "imagesets/jingquedianji_0.imageset";
     if(name=="zhangdouxiaotouxiang0")return "imagesets/zhangdouxiaotouxiang_0.imageset";
@@ -92,23 +93,45 @@ float ReadTutorialFontSize(DialogAssets& assets,std::string_view name){
     Require(std::isfinite(size)&&size>0&&size<128,"invalid tutorial font size");return size;
 }
 TutorialPresentation PrepareTextPanelPresentation(DialogAssets& assets,std::string_view member,std::string_view control){
-    TutorialPresentation out;TiXmlDocument layout;Xml(assets,member,layout);bool found=false;std::string font_name;
+    auto panels=PrepareTextPanels(assets,assets.Read(member),{std::string(control)});
+    return std::move(panels.begin()->second);
+}
+std::map<std::string,TutorialPresentation> PrepareTextPanels(DialogAssets& assets,
+    const std::vector<std::uint8_t>& bytes,const std::vector<std::string>& controls){
+    std::map<std::string,TutorialPresentation> panels;
+    if(controls.empty())return panels;
+    // Keep the original legacy decoding, even when the control tree was read
+    // using TinyXML's automatic encoding detection.
+    TiXmlDocument layout;ParseXml(bytes,layout);
+    const std::set<std::string> requested(controls.begin(),controls.end());
+    std::map<std::string,float> sizes;
     std::function<void(const TiXmlElement&,TutorialRect,std::string)> walk;
     walk=[&](const TiXmlElement& node,TutorialRect parent,std::string font){
         const auto own_font=Property(node,"Font",false);if(!own_font.empty())font=own_font;
         const auto rect=Rect(Property(node,"UnifiedAreaRect"),parent);
-        if(Attr(node,"Name")==control){
-            Require(!found,"duplicate text panel");found=true;font_name=font;out.text_rect=rect;
+        const auto name=Attr(node,"Name");
+        if(requested.contains(name)){
+            auto [panel,inserted]=panels.try_emplace(name);
+            Require(inserted,"duplicate text panel");
+            auto& out=panel->second;
+            out.text_rect=rect;
             out.format_for_sc=Property(node,"FormatForSC",false)=="True";
             out.line_space=std::stof(Property(node,"LineSpaceExtent"));out.color=static_cast<std::uint32_t>(std::stoul(Property(node,"NormalTextColour"),nullptr,16));
             out.vertical_scroll=Property(node,"VScrollVisible",false)=="True";
+            auto [size,unread]=sizes.try_emplace(font);
+            if(unread){
+                TiXmlDocument definition;Xml(assets,"fonts/"+font+".font",definition);
+                size->second=std::stof(Attr(*definition.RootElement(),"Size"));
+            }
+            out.font_size=size->second;
+            Require(std::isfinite(out.font_size)&&out.font_size>0&&out.font_size<128&&std::isfinite(out.line_space)&&out.line_space>=0,"invalid text panel style");
             for(const auto* p=node.FirstChildElement("Property");p;p=p->NextSiblingElement("Property")){const auto key=Attr(*p,"Name");if(key.starts_with("olxVertScrollbar"))out.scroll_images.emplace(key,Image(assets,Attr(*p,"Value")));}
         }
         for(const auto* child=node.FirstChildElement("Window");child;child=child->NextSiblingElement("Window"))walk(*child,rect,font);
     };
-    const auto* root=layout.RootElement()->FirstChildElement("Window");Require(root,"missing text panel root");walk(*root,{0,0,800,600},"system");Require(found,"missing text panel");
-    TiXmlDocument font;Xml(assets,"fonts/"+font_name+".font",font);out.font_size=std::stof(Attr(*font.RootElement(),"Size"));
-    Require(std::isfinite(out.font_size)&&out.font_size>0&&out.font_size<128&&std::isfinite(out.line_space)&&out.line_space>=0,"invalid text panel style");return out;
+    const auto* root=layout.RootElement()->FirstChildElement("Window");Require(root,"missing text panel root");walk(*root,{0,0,800,600},"system");
+    Require(panels.size()==requested.size(),"missing text panel");
+    return panels;
 }
 TutorialPresentation PrepareTutorialLayout(DialogAssets& assets){TutorialPresentation out;TiXmlDocument layout;Xml(assets,"layouts/TutorialWindow.xml",layout);Require(std::string_view(layout.RootElement()->Value())=="GUILayout","invalid tutorial layout root");const auto* root=layout.RootElement()->FirstChildElement("Window");Require(root && !root->NextSiblingElement("Window"),"invalid tutorial layout window");Walk(assets,*root,{0,0,800,600},out,0);
     TiXmlDocument font;Xml(assets,"fonts/system.font",font);out.font=Attr(*font.RootElement(),"Filename");std::replace(out.font.begin(),out.font.end(),'\\','/');Require(out.font.starts_with("gamedata/ui/fonts/") && out.font.find("..") ==out.font.npos,"invalid tutorial font");out.font.erase(0,12);out.font_size=std::stof(Attr(*font.RootElement(),"Size"));Require(std::isfinite(out.font_size)&&out.font_size>0&&out.font_size<128&&std::isfinite(out.line_space)&&out.line_space>=0&&!out.button.member.empty()&&out.text_rect[2]>out.text_rect[0],"incomplete tutorial style");return out;}

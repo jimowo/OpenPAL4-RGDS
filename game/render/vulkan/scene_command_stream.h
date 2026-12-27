@@ -42,7 +42,11 @@ struct SceneCommand {
 // one. No other user of this command buffer/pool may run until Drain returns.
 // Short runs never wake a worker. A partial tail runs locally after the join.
 class SceneCommandStream final {
+#ifdef PAL4_RGDS_STATIC_MESH
+    static constexpr std::size_t capacity=24;
+#else
     static constexpr std::size_t capacity=96;
+#endif
     struct Page {
         SceneCommand draws[capacity];
         void Record(VkCommandBuffer command,std::size_t n) const noexcept {

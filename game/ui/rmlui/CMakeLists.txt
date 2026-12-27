@@ -47,7 +47,16 @@ endif()
 FetchContent_Declare(pal4_rmlui
     SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../../third_party/rmlui")
 FetchContent_MakeAvailable(pal4_rmlui)
+if(PAL4_RGDS)
+    set_property(SOURCE "${pal4_rmlui_SOURCE_DIR}/Source/Core/FontEffectOutline.cpp"
+        TARGET_DIRECTORY rmlui_core APPEND PROPERTY COMPILE_DEFINITIONS PAL4_RGDS_OUTLINE)
+    set_property(SOURCE "${pal4_rmlui_SOURCE_DIR}/Source/Core/ElementText.cpp"
+        TARGET_DIRECTORY rmlui_core APPEND PROPERTY COMPILE_DEFINITIONS PAL4_RGDS_TEXT_OFFSET)
+endif()
 add_library(pal4_rmlui_session STATIC views/session.cpp views/menu_views.cpp views/player_settings_view.cpp views/poetry_view.cpp ../../ui/game/loading_window.cpp)
+if(PAL4_RGDS)
+    set_property(SOURCE views/session.cpp APPEND PROPERTY COMPILE_DEFINITIONS PAL4_RGDS_SHARED_CATALOG)
+endif()
 add_library(pal4_rmlui_sequence STATIC ../game/ui_sequence.cpp
     ../../third_party/tinyxml-2.5.3/tinyxml.cpp ../../third_party/tinyxml-2.5.3/tinyxmlparser.cpp
     ../../third_party/tinyxml-2.5.3/tinyxmlerror.cpp)
@@ -90,6 +99,10 @@ target_link_libraries(pal4_rmlui_text PUBLIC pal4_rmlui_session PRIVATE pal4_rml
 add_library(pal4_rmlui_dialogue STATIC views/dialogue_view.cpp)
 target_link_libraries(pal4_rmlui_dialogue PUBLIC pal4_rmlui_session PRIVATE pal4_rmlui_text pal4_rmlui_dialog_layout)
 add_library(pal4_rmlui_text_window STATIC views/text_window_view.cpp views/introduction_view.cpp views/prompt_view.cpp)
+if(PAL4_RGDS)
+    set_property(SOURCE views/rich_text_viewport.cpp APPEND PROPERTY COMPILE_DEFINITIONS PAL4_RGDS_RICH_RUNS)
+    set_property(SOURCE views/text_window_view.cpp APPEND PROPERTY COMPILE_DEFINITIONS PAL4_RGDS_TEXT_PREFETCH)
+endif()
 target_link_libraries(pal4_rmlui_text_window PUBLIC pal4_rmlui_session PRIVATE pal4_rmlui_text pal4_rmlui_dialog_layout)
 if(MSVC)
     target_compile_options(pal4_rmlui_text_window PRIVATE /utf-8 /W4)
@@ -146,6 +159,9 @@ if(MSVC)
 endif()
 add_library(pal4_rmlui_role_state STATIC views/role_state_view.cpp)
 add_library(pal4_rmlui_control_page STATIC views/control_page_view.cpp views/control_list_viewport.cpp views/jump_progress_view.cpp)
+if(PAL4_RGDS)
+    target_compile_definitions(pal4_rmlui_control_page PRIVATE PAL4_RGDS_RUN_ICON)
+endif()
 # Existing .pal4data installations retain their converted RML across upgrades.
 # Embed the authored rules so old converted documents get the same layout.
 foreach(_window Trade Smith)

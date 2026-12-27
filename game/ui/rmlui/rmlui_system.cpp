@@ -539,7 +539,8 @@ private:
     std::shared_ptr<ControlPageView> NewPage(std::string layout) {
         return rmlui::CreateControlPageView(context_,root_,reader_,std::move(layout));
     }
-    bool Enabled(unsigned selector) const {
+    bool Enabled(unsigned selector) const override {
+        if(selector<1 || selector>tabs.size())return false;
         if(selector==forge_selector)
             return host_.players.Prepared() && host_.players.Slots()[3].inventory_enabled;
         return CanOpenPage(selector) && host_.game_entries.Get(tabs.at(selector-1).permission).value_or(0)!=0;

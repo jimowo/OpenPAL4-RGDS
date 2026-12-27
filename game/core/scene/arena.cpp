@@ -1,3 +1,5 @@
+#include <future>
+#include <map>
 #include "core/scene/arena.h"
 #include "core/resources/read_only_bytes_stream.h"
 #include "core/resources/dff_collision.h"
@@ -47,7 +49,7 @@ ArenaDescription ReadArenaDescription(std::istream& input) {
     if(version>=3){const auto flags=Word(input);Require((flags&~3u)==0,"unknown arena collision capability");result.object_collision_cache=(flags&1)!=0;result.event_collision_cache=(flags&2)!=0;}
     Require(input.peek()==std::char_traits<char>::eof(),"trailing arena description bytes");return result;
 }
-ArenaResources LoadArenaResources(std::string_view world,std::string_view scene,const ArenaAssetReader& read,const std::function<CollisionMesh()>& original_collision,bool original_events,const std::function<ObjectCollisionGeometry(const SceneGob&,const std::shared_ptr<const ActorDffSource>)>& original_object,const std::function<ArenaDescription()>& original_description,const std::function<Scene(std::string_view)>& original_environment,const std::function<Scene()>& original_world,const std::function<Actor(const SceneNpc&)>& original_npc,const std::function<Actor(const SceneGob&)>& original_gob,const OptionalSceneMemberReader& original_optional_member,std::string_view runtime_scene) {
+ArenaResources LoadArenaResources(std::string_view world,std::string_view scene,const ArenaAssetReader& read,const std::function<CollisionMesh()>& original_collision,bool original_events,const std::function<ObjectCollisionGeometry(const SceneGob&,const std::shared_ptr<const ActorDffSource>)>& original_object,const std::function<ArenaDescription()>& original_description,const std::function<Scene(std::string_view)>& original_environment,const std::function<Scene()>& original_world,const std::function<Actor(const SceneNpc&)>& original_npc,const std::function<Actor(const SceneGob&)>& original_gob,const OptionalSceneMemberReader& original_optional_member,std::string_view runtime_scene,bool defer_world,const std::function<Actor(const SceneNpc&)>& worker_npc) {
     Require(Name(world) && Name(scene),"invalid arena request name");
     if(runtime_scene.empty())runtime_scene=scene;
     Require(Name(runtime_scene),"invalid arena runtime scene name");
@@ -55,10 +57,16 @@ ArenaResources LoadArenaResources(std::string_view world,std::string_view scene,
     const auto base="arena/"+std::string(world)+"/"+std::string(scene)+"/";
     ArenaResources result;result.runtime_scene=std::string(runtime_scene);result.description=original_description?original_description():Asset(read,base+"arena.p4d",ReadArenaDescription);
     Require(result.description.world==world && result.description.scene==scene,"arena request/description mismatch");
-    result.world=original_world?original_world():Asset(read,base+"world.p4s",ReadScene);BuildWorldSegmentIndex(result.world);result.collision=original_collision?original_collision():Asset(read,base+"collision.p4c",ReadCollision);
+    auto finish_world=[&]{
+        result.world=original_world?original_world():Asset(read,base+"world.p4s",ReadScene);
+        BuildWorldSegmentIndex(result.world);
+    };
+    // A caller with an independent BSP job can collect it after the actors.
+    if(!defer_world)finish_world();
+    result.collision=original_collision?original_collision():Asset(read,base+"collision.p4c",ReadCollision);
     for(const auto& kind:result.description.environment_files)
         {auto mesh=original_environment?original_environment(kind):Asset(read,base+"environment/"+kind+".p4s",ReadScene);
-        mesh.saturation=result.world.saturation;mesh.brightness=result.world.brightness;
+        if(!defer_world){mesh.saturation=result.world.saturation;mesh.brightness=result.world.brightness;}
         result.environment.push_back({kind,std::move(mesh)});}
     result.catalog.npcs=SceneTable(read,original_optional_member,scene_base,"npcInfo.npc",ReadSceneNpcs);
     // The original loader leaves the object manager empty when the member is absent.
@@ -86,10 +94,28 @@ ArenaResources LoadArenaResources(std::string_view world,std::string_view scene,
     if(!original_optional_member)
         for(const auto& camera:result.description.camera_files)
             result.catalog.cameras.emplace_back(camera,Asset(read,base+camera,ReadSceneCameras));
-    for(const auto& npc:result.catalog.npcs) {
+    std::future<Actor> pending_npc;
+    std::map<std::string,std::size_t> npc_models;
+    for(std::size_t index=0;index<result.catalog.npcs.size();++index) {
+        const auto& npc=result.catalog.npcs[index];
         Require(Name(npc.name) && Name(npc.resource),"invalid arena NPC resource");
         ArenaActor actor;actor.name=npc.name;actor.animation=npc.DefaultAction().value_or("");actor.position=npc.position;actor.rotation=npc.rotation;actor.state=npc.flags[0];
-        actor.actor=original_npc?original_npc(npc):Asset(read,base+"entities/"+npc.name+".p4a",ReadActor);
+        // The RGDS NPC reader depends only on resource. Copy the unposed
+        // actor value, leaving transforms and playback local to each NPC.
+        const auto existing=npc_models.find(npc.resource);
+        if(existing!=npc_models.end())actor.actor=result.actors.at(existing->second).actor;
+        else if(pending_npc.valid())actor.actor=pending_npc.get();
+        else{
+            if(worker_npc && index+1<result.catalog.npcs.size()){
+                const auto& next=result.catalog.npcs[index+1];
+                if(Name(next.name) && Name(next.resource) && next.resource!=npc.resource &&
+                   !npc_models.contains(next.resource))
+                    pending_npc=std::async(std::launch::async|std::launch::deferred,
+                        worker_npc,std::cref(next));
+            }
+            actor.actor=original_npc?original_npc(npc):Asset(read,base+"entities/"+npc.name+".p4a",ReadActor);
+        }
+        if(worker_npc)npc_models.emplace(npc.resource,result.actors.size());
         if(!actor.animation.empty()) {
             const auto same_action=[](std::string_view a,std::string_view b){
                 if(a.size()!=b.size())return false;
@@ -129,6 +155,13 @@ ArenaResources LoadArenaResources(std::string_view world,std::string_view scene,
         PrepareActorInstanceRoot(actor.actor);
         if(gob.type!=8 && result.description.object_collision_cache){actor.collision=original_object?original_object(gob,actor.actor.dff_source):Asset(read,base+"entities/"+gob.name+".p4g",ReadObjectCollision);ValidateObjectCollision(*actor.collision,actor.actor);}
         result.actors.push_back(std::move(actor));
+    }
+    if(defer_world){
+        finish_world();
+        for(auto& layer:result.environment){
+            layer.mesh.saturation=result.world.saturation;
+            layer.mesh.brightness=result.world.brightness;
+        }
     }
     return result;
 }

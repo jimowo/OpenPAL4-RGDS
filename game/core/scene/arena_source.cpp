@@ -1,4 +1,7 @@
+#include <cstdlib>
 #include "core/resources/game_path.h"
+#include <mutex>
+#include <unordered_set>
 #include "core/scene/arena_source.h"
 #include "core/base/low_memory.h"
 #include "core/scene/compact_texture.h"
@@ -53,7 +56,6 @@ struct ArenaSource::Impl {
         struct CachedTexture {std::shared_ptr<const Texture> image;std::size_t bytes{};std::uint64_t last_use{};};
         using TextureMap=std::map<std::pair<std::string,TextureDecodeMode>,CachedTexture>;
         std::ifstream stream;PackageReader reader;
-        std::optional<std::vector<std::string>> listed_files;
         std::vector<std::string> animation_files;
         bool animation_files_initialized{};
         std::map<std::string,std::vector<std::string>,std::less<>> animation_names;
@@ -63,7 +65,11 @@ struct ArenaSource::Impl {
             if(!input)throw std::runtime_error("cannot open original resource package: "+resolved.string());
             return input;
         }
-        explicit Original(const std::filesystem::path& path):stream(Open(path)),reader(stream){}
+        std::filesystem::path actorArchive;
+        explicit Original(const std::filesystem::path& path):stream(Open(path)),reader(stream){
+            if(std::getenv("PAL4_RGDS_PANEL") && !LowMemoryMode() && path.filename()=="palactor.cpk")
+                actorArchive=path;
+        }
         static std::size_t TextureBytes(const Texture& image) {
             auto total=image.rgba.size();
             if(image.blocks)for(const auto& level:image.blocks->levels){
@@ -72,21 +78,65 @@ struct ArenaSource::Impl {
             }
             return total;
         }
+        std::vector<std::string> CollectAnimationFiles(std::uint64_t& loads,std::uint64_t& enumerated){
+            auto collect=[&]{
+                auto files=reader.ListFiles();++loads;enumerated+=files.size();
+                std::vector<std::string> result;
+                std::unordered_set<std::string> seen;
+                for(auto& file:files){
+                    if(file.size()<=4)continue;
+                    auto extension=file.substr(file.size()-4);
+                    for(auto& c:extension)if(c>='A' && c<='Z')c=static_cast<char>(c-'A'+'a');
+                    // Identical leaf names cause identical Find calls under a given prefix.
+                    if(extension==".anm" && (actorArchive.empty() || seen.insert(file).second))
+                        result.push_back(std::move(file));
+                }
+                return result;
+            };
+            if(actorArchive.empty())return collect();
+            // Share names only. Each reader still resolves its own member offsets.
+            struct Index {
+                std::filesystem::path path;
+                std::filesystem::file_time_type modified{};
+                std::uintmax_t size{};
+                std::vector<std::string> files;
+            };
+            static std::mutex mutex;
+            static Index index;
+            const auto path=ResolveOriginalPath(actorArchive);
+            const auto modified=std::filesystem::last_write_time(path);
+            const auto size=std::filesystem::file_size(path);
+            std::lock_guard lock(mutex);
+            if(index.path!=path || index.modified!=modified || index.size!=size)
+                index=Index{path,modified,size,collect()};
+            return index.files;
+        }
         const std::vector<std::string>& AnimationNames(const std::string& prefix,
             std::uint64_t& scans,std::uint64_t& cache_hits,std::uint64_t& list_loads,
             std::uint64_t& names_enumerated,std::uint64_t& find_probes) {
             if(const auto cached=animation_names.find(prefix);cached!=animation_names.end()){
                 ++cache_hits;return cached->second;
             }
-            ++scans;
-            if(!listed_files){listed_files=reader.ListFiles();++list_loads;names_enumerated+=listed_files->size();}
-            if(!animation_files_initialized){
-                for(auto file:*listed_files){
-                    if(file.size()<=4)continue;
-                    auto extension=file.substr(file.size()-4);
-                    for(auto& c:extension)if(c>='A' && c<='Z')c=static_cast<char>(c-'A'+'a');
-                    if(extension==".anm")animation_files.push_back(std::move(file));
+            // Keep immutable name lists across scene and combat readers.
+            // The animation streams, skeletons and playback remain independent.
+            struct ActorLists {
+                std::filesystem::path archive;
+                decltype(animation_names) names;
+            };
+            static thread_local ActorLists shared;
+            if(!actorArchive.empty()){
+                if(shared.archive!=actorArchive){
+                    shared.names.clear();
+                    shared.archive=actorArchive;
                 }
+                if(auto it=shared.names.find(prefix);it!=shared.names.end()){
+                    ++cache_hits;
+                    return animation_names.emplace(prefix,it->second).first->second;
+                }
+            }
+            ++scans;
+            if(!animation_files_initialized){
+                animation_files=CollectAnimationFiles(list_loads,names_enumerated);
                 animation_files_initialized=true;
             }
             std::map<std::string,std::string> names;
@@ -99,6 +149,10 @@ struct ArenaSource::Impl {
             if(names.size()>128)throw std::runtime_error("too many original actor animations");
             std::vector<std::string> result;result.reserve(names.size());
             for(const auto& entry:names)result.push_back(entry.second);
+            if(!actorArchive.empty()){
+                if(shared.names.size()>=64)shared.names.clear();
+                shared.names.emplace(prefix,result);
+            }
             return animation_names.emplace(prefix,std::move(result)).first->second;
         }
     };
@@ -121,9 +175,48 @@ struct ArenaSource::Impl {
         std::size_t total=0;for(const auto& [package_name,archive]:originals){(void)package_name;total+=archive->textures.size();}
         return total;
     }
+    // Scene and combat instantiate separate readers. Only immutable decoded
+    // actor images are shared, never the archive stream or animation state.
+    struct ActorImages {
+        static constexpr std::size_t byteLimit=48u*1024u*1024u;
+        std::filesystem::path archive;
+        Original::TextureMap entries;
+        std::size_t bytes{};
+        std::uint64_t clock{};
+        void Insert(const Original::TextureMap::key_type& key,std::shared_ptr<const Texture> image,std::size_t size){
+            if(size>byteLimit || entries.contains(key))return;
+            while(entries.size()>=texture_cache_entry_limit || bytes>byteLimit-size){
+                auto victim=std::min_element(entries.begin(),entries.end(),[](const auto& a,const auto& b){
+                    return a.second.last_use<b.second.last_use;
+                });
+                bytes-=victim->second.bytes;
+                entries.erase(victim);
+            }
+            entries.emplace(key,Original::CachedTexture{std::move(image),size,++clock});
+            bytes+=size;
+        }
+    };
+    static ActorImages& SharedActors(const Original& source){
+        static thread_local ActorImages images;
+        if(images.archive!=source.actorArchive){
+            images={};
+            images.archive=source.actorArchive;
+        }
+        return images;
+    }
     std::shared_ptr<const Texture> FindTexture(Original& archive,const std::string& request,Original::TextureDecodeMode mode) {
         const auto found=archive.textures.find({request,mode});
-        if(found==archive.textures.end()){++texture_cache_misses;return {};}
+        if(found==archive.textures.end()){
+            if(!archive.actorArchive.empty()){
+                auto& images=SharedActors(archive);
+                if(auto hit=images.entries.find({request,mode});hit!=images.entries.end()){
+                    ++texture_cache_hits;
+                    hit->second.last_use=++images.clock;
+                    return hit->second.image;
+                }
+            }
+            ++texture_cache_misses;return {};
+        }
         ++texture_cache_hits;found->second.last_use=++texture_cache_clock;return found->second.image;
     }
     void EvictOldestTexture() {
@@ -149,6 +242,9 @@ struct ArenaSource::Impl {
         }
         auto cached=std::make_shared<const Texture>(std::move(image));
         archive.textures.emplace(key,Original::CachedTexture{cached,bytes,++texture_cache_clock});
+        if(!archive.actorArchive.empty()){
+            SharedActors(archive).Insert(key,cached,bytes);
+        }
         ++texture_cache_insertions;return cached;
     }
     std::shared_ptr<const Texture> ReadReflection(const std::string& member){
@@ -321,7 +417,12 @@ Scene ArenaSource::ReadOriginalWorld(std::string_view world,std::string_view sce
     const auto texture=[&](std::string_view name){return TryReadOriginalTexture(directory,name);};
     Scene result;
     const auto lighting=config?std::optional<std::span<const std::uint8_t>>(*config):std::nullopt;
-    try{result=ReadBspScene(*bsp,lighting,texture,texture);}catch(const std::exception& e){throw std::runtime_error(directory+std::string(scene)+".bsp: "+e.what());}
+    std::function<std::optional<Texture>(std::string_view)> worker;
+#ifdef PAL4_RGDS_WORLD_TEXTURES
+    ArenaSource secondary(impl_->game_data);
+    worker=[&](std::string_view name){return secondary.TryReadOriginalTexture(directory,name);};
+#endif
+    try{result=ReadBspScene(*bsp,lighting,texture,texture,worker);}catch(const std::exception& e){throw std::runtime_error(directory+std::string(scene)+".bsp: "+e.what());}
     const auto bytes=ReadObjectMember(directory,"world.flr");
     const auto modes=ReadWorldMaterialModes(bytes?std::optional<std::span<const std::uint8_t>>(*bytes):std::nullopt);
     if(auto uva=ReadObjectMember(directory,std::string(scene)+".uva"))

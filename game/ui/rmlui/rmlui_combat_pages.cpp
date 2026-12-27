@@ -1,4 +1,5 @@
 #include "rmlui_combat_pages.h"
+#include "ui/rmlui/views/control_page_group.h"
 #include "ui/rmlui/views/control_page_view.h"
 #include "core/combat/combat_command_selection.h"
 #include "core/combat/combat_actor_registry.h"
@@ -92,6 +93,14 @@ void RmlCombatPages::SetModal(std::shared_ptr<portable::ControlPageView> modal){
     if(modal_)modal_->BindControlFeedback(feedback_);
 }
 void RmlCombatPages::Draw(float elapsed){
+#ifdef PAL4_RGDS_STATIC_MESH
+    // Tick each document once, then lay out and render the shared context.
+    std::array<portable::ControlPageView*,5> active{};
+    std::size_t count=0;
+    for(auto& page:pages_)if(page->Presented())active[count++]=page.get();
+    if(modal_ && modal_->Presented())active[count++]=modal_.get();
+    if(count && rmlui::DrawSimplePagesTogether({active.data(),count},elapsed))return;
+#endif
     // All pages share one Rml context; one Draw submits the entire context.
     for(auto& page:pages_)if(page->Presented())page->Update(elapsed);
     if(modal_ && modal_->Presented()){modal_->Update(elapsed);modal_->Draw(0);return;}

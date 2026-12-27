@@ -1,5 +1,7 @@
 # OpenPAL4 · 仙剑奇侠传四程序重建
 
+**RG DS · BananaOS · R37 七键版**　[编译、安装与操作](game/ports/linux/rgds/README.md) · [副屏开发](docs/RGDS-SECOND-SCREEN.md) · [性能优化复盘](docs/RGDS-OPTIMIZATION.md)
+
 [![Android VK](https://github.com/betesla/OpenPAL4/actions/workflows/vk-android.yml/badge.svg?branch=main)](https://github.com/betesla/OpenPAL4/actions/workflows/vk-android.yml?query=branch%3Amain)
 [![Windows VK](https://github.com/betesla/OpenPAL4/actions/workflows/vk-windows.yml/badge.svg?branch=main)](https://github.com/betesla/OpenPAL4/actions/workflows/vk-windows.yml?query=branch%3Amain)
 [![Linux VK](https://github.com/betesla/OpenPAL4/actions/workflows/vk-linux.yml/badge.svg?branch=main)](https://github.com/betesla/OpenPAL4/actions/workflows/vk-linux.yml?query=branch%3Amain)

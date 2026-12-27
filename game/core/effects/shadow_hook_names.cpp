@@ -25,6 +25,9 @@ struct ShadowHookNames::Impl final:IClumpManagerRuntime,ITextFilePairSink {
     ObjectMemory memory;
     std::uint32_t manager=memory.Allocate(16),query=memory.Allocate(12);
     std::map<std::uint32_t,std::string> texts;
+#ifdef PAL4_RGDS_SHADOW_NAMES
+    std::map<std::string,bool,std::less<>> matches;
+#endif
     std::vector<std::uint32_t> collection;
     ~Impl(){
         ClearLoadCollection(1);CleanupString(query);
@@ -87,8 +90,27 @@ struct ShadowHookNames::Impl final:IClumpManagerRuntime,ITextFilePairSink {
 };
 ShadowHookNames::ShadowHookNames():impl_(std::make_unique<Impl>()){}
 ShadowHookNames::~ShadowHookNames()=default;
-bool ShadowHookNames::Load(const std::filesystem::path& path){return ClumpManager::LoadClump(impl_->manager,path.string(),*impl_);}
-bool ShadowHookNames::Matches(std::string_view name){return ClumpManager::FindClump(impl_->manager,name,*impl_)!=0;}
+bool ShadowHookNames::Load(const std::filesystem::path& path){
+#ifdef PAL4_RGDS_SHADOW_NAMES
+    impl_->matches.clear();
+#endif
+    return ClumpManager::LoadClump(impl_->manager,path.string(),*impl_);
+}
+bool ShadowHookNames::Matches(std::string_view name){
+#ifdef PAL4_RGDS_SHADOW_NAMES
+    // Cache the original prefix test only. Geometry flags still change each pass.
+    auto& matches=impl_->matches;
+    if(auto it=matches.find(name);it!=matches.end())return it->second;
+#endif
+    const bool result=ClumpManager::FindClump(impl_->manager,name,*impl_)!=0;
+#ifdef PAL4_RGDS_SHADOW_NAMES
+    if(name.size()<=256){
+        if(matches.size()>=512)matches.clear();
+        matches.emplace(name,result);
+    }
+#endif
+    return result;
+}
 std::size_t ShadowHookNames::Count()const{return (impl_->memory.ReadDword(impl_->manager+8)-impl_->memory.ReadDword(impl_->manager+4))/12;}
 std::size_t ShadowHookNames::LiveLogicalRecords()const{return impl_->memory.OwnedAllocationCount()+impl_->texts.size();}
 }

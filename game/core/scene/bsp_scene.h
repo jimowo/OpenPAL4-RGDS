@@ -10,5 +10,6 @@ namespace pal4::portable {
 // A missing configuration keeps the original default world pipeline.
 Scene ReadBspScene(std::span<const std::uint8_t> bsp,std::optional<std::span<const std::uint8_t>> light_config,
                    const std::function<std::optional<Texture>(std::string_view)>& texture,
-                   const std::function<std::optional<Texture>(std::string_view)>& lightmap = {});
+                   const std::function<std::optional<Texture>(std::string_view)>& lightmap = {},
+                   const std::function<std::optional<Texture>(std::string_view)>& worker_texture = {});
 }

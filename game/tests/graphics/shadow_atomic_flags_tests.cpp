@@ -16,6 +16,8 @@ int main(int argc,char** argv)try{
     const auto allocations=names.LiveLogicalRecords();
     for(unsigned i=0;i<1000;++i)Check(names.Matches("RHandWeaponMesh"),"repeated name lookup");
     Check(names.LiveLogicalRecords()==allocations,"query record leak");
+    for(unsigned i=0;i<1100;++i)Check(!names.Matches("unknown"+std::to_string(i)),"unexpected hook after eviction");
+    Check(names.Matches("RHandWeaponMesh"),"hook lost after eviction");
     Check(!names.Load(output/"not-present.hnt") && names.Count()==2 && names.Matches("LHandWeaponMesh"),"missing load erased names");
     {std::ofstream empty(output/"empty.hnt");empty<<"// no entries\n";}
     Check(!names.Load(output/"empty.hnt") && names.Count()==2,"empty load erased names");
@@ -31,8 +33,10 @@ int main(int argc,char** argv)try{
     ActorShadowFlags retained(reusable,compareNames);
     for(unsigned frame=0;frame<20;++frame){
         if(frame==10){
+            Check(!compareNames.Matches("BodyMesh"),"hook unexpectedly present before append");
             std::ofstream added(output/"added.hnt");added<<"{Body$body}\n";added.close();
             Check(compareNames.Load(output/"added.hnt"),"dynamic hook load failed");
+            Check(compareNames.Matches("BodyMesh"),"negative lookup persisted across append");
         }
         for(std::size_t i=0;i<b.geometry_flags.size();++i){
             const auto value=static_cast<std::uint32_t>(frame*37+i*11);

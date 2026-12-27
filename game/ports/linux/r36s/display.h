@@ -5,6 +5,7 @@ class Display {
 public:
     Display();
     ~Display();
+    bool VSync() const;
     Display(const Display&) = delete;
     Display& operator=(const Display&) = delete;
     void Present(const void* pixels, bool rgba);

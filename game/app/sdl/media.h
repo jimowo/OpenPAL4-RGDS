@@ -4,6 +4,7 @@
 #include <memory>
 #include <list>
 #include <filesystem>
+#include <future>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -54,6 +55,9 @@ private:
         std::vector<std::uint8_t> bytes;
     };
     std::list<Track> tracks_;
+    std::future<Track> combat_track_;
+    std::string predicted_world_,predicted_scene_,predicted_member_;
+    void PrepareCombatTrack();
     std::vector<std::uint8_t> ReadMusic(const std::string& member);
     void StartMusic(const portable::MediaCommand&);
     std::optional<portable::MediaCommand> pending_;

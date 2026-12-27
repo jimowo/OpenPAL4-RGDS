@@ -51,7 +51,8 @@ ArenaResources LoadArenaResources(std::string_view world,std::string_view scene,
                                   const std::function<Actor(const SceneNpc&)>& original_npc={},
                                   const std::function<Actor(const SceneGob&)>& original_gob={},
                                   const OptionalSceneMemberReader& original_optional_member={},
-                                  std::string_view runtime_scene={});
+                                  std::string_view runtime_scene={},bool defer_world=false,
+                                  const std::function<Actor(const SceneNpc&)>& worker_npc={});
 void WriteArenaReport(std::ostream& output,const ArenaResources& arena);
 class ScenePathways;
 // Nonempty pathway data requires the actual staged, scene-owned grids.

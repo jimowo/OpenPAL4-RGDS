@@ -8,6 +8,7 @@ namespace pal4::vulkan {
 struct NativeSkinTemplate {
     AtomicMesh mesh;
     std::uint64_t repairedUvs{};
+    std::uint64_t generation{};
 };
 
 class ScopedNativeSkin {
@@ -23,6 +24,7 @@ public:
     ~ScopedNativeSkin(){active_=previous_;}
     ScopedNativeSkin(const ScopedNativeSkin&)=delete;
     ScopedNativeSkin& operator=(const ScopedNativeSkin&)=delete;
+    static const ScopedNativeSkin* Active() noexcept {return active_;}
     static const ScopedNativeSkin* Current(rw::Atomic& atomic) noexcept {
         return active_ && &active_->atomic==&atomic ? active_ : nullptr;
     }
