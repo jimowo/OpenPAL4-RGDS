@@ -1,6 +1,6 @@
 # OpenPAL4 for RG DS
 
-适配 BananaOS 的 AArch64 版本。前台从 Ports 运行 OpenPAL4，使用 DSI-2 上屏 640×480。DSI-1 下屏显示独立地图和七键助手，进入交互界面时支持镜像触摸。启动器调用本机 Peel3DS 的 Vulkan 辅助脚本，运行时临时切换 Mali 驱动，退出时恢复 Panfrost。启动前会检查 GPU 占用和内核匹配。播放器使用 BananaOS 随附的 Bilinana 媒体库。
+适配 BananaOS 的 AArch64 版本。前台从 Ports 运行 OpenPAL4，使用 DSI-2 上屏 640×480。DSI-1 下屏显示独立地图和七键助手，按 R3 切换镜像触摸。安装包已集成 Vulkan 驱动、切换脚本与视频解码库，无需安装 Peel3DS 或 Bilinana。适用于 BananaOS 内核 `7.2.7-banana`，仍需正版游戏数据和高清 UI 包。实测 BananaOS 0.8.1。退出时恢复 Panfrost。升级请同时覆盖中文启动脚本、程序和整个 `openpal4/runtime/` 目录。
 
 ## R37 七键助手
 
@@ -48,7 +48,9 @@ python OpenPAL4/game/ports/linux/rgds/panel_skin.py
 
 prepare.py 下载交叉链接所需的开发库、主机着色器工具和上游高清界面包，校验后的界面位于 deps/hd-ui-1.0.0。构建时通过 CMake 获取固定版本 SDL2_mixer 2.8.1 并静态启用 minimp3。程序和着色器输出到 stage，游戏数据和 UI 单独放置。增量构建可省略 -Fresh。
 
-构建需要外部 rgds-sdk。目录应包含 ziglang/zig.exe、tools/bin/ninja.exe、tools/cmake/data/bin/cmake.exe 和 sysroot 下的 include、lib。SDK 和游戏资源未随仓库发布。生成的 stage/openpal4/pal4-linux-vulkan 与 stage/OpenPAL4.sh 配套。更新旧版 pal4-fast 时，将新程序改名为 pal4-fast 并一并复制 assistant.bin，保留原启动器与 user 目录。
+构建需要外部 rgds-sdk。目录应包含 ziglang/zig.exe、tools/bin/ninja.exe、tools/cmake/data/bin/cmake.exe 和 sysroot 下的 include、lib。SDK 和游戏资源未随仓库发布。生成的 stage/openpal4/pal4-linux-vulkan 与 stage/OpenPAL4.sh 配套。从 Release 安装包复制 openpal4/runtime 到 stage/openpal4/，用本目录 vulkan.sh 覆盖 runtime/vulkan.sh。发布时将程序改名为 pal4-fast，并把脚本内 pal4-linux-vulkan 同步改成 pal4-fast。保留 user 目录。
+
+prepare.py 会校验配套源码包并解压 FFmpeg 头文件和链接库。自行编译时在源码包目录解压 FFmpeg 源码，按 build-ffmpeg.sh 的说明构建。仅启用 Bink 解复用及视频、音频解码，动态链接 LGPL 版 FFmpeg。内核模块源码与构建说明见源码包的 vulkan-driver.tar.gz。
 
 ## 数据校验
 

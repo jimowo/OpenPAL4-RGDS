@@ -4,6 +4,8 @@
 
 **RG DS · BananaOS · R37 走跑分离版**　[最新安装包](https://github.com/jimowo/OpenPAL4-RGDS/releases/latest) · [编译、安装与操作](game/ports/linux/rgds/README.md) · [副屏开发](docs/RGDS-SECOND-SCREEN.md) · [性能优化复盘](docs/RGDS-OPTIMIZATION.md)
 
+安装包已集成 Vulkan 驱动、切换脚本与视频解码库，无需安装 Peel3DS 或 Bilinana。适用于 BananaOS 内核 `7.2.7-banana`，仍需正版游戏数据和高清 UI 包。
+
 ### 虚拟鼠标模式（R3）
 
 按下右摇杆（R3），下屏会镜像上屏。用右摇杆把黄色准星移到目标上，**按 A 就是单击鼠标左键**。

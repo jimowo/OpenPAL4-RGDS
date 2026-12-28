@@ -5,15 +5,18 @@ cd "$base/openpal4"
 mkdir -p logs user state
 exec >>logs/start.log 2>&1
 date -u
-helper=/data/store/apps/peel3ds/runtime/vulkan.sh
+helper="$PWD/runtime/vulkan.sh"
 for path in pal4-linux-vulkan atomic_basic.vert.spv atomic_basic.frag.spv ui/manifest.json gamedata/database.cpk gamedata/script.cpk gamedata/PALActor.cpk gamedata/ui.cpk gamedata/PALWorld/q01.cpk gamedata/Music/p01-1.smp gamedata/VideoA.cpk gamedata/videob.cpk "$helper"; do
     [ -e "$path" ] || { echo "Missing $path"; exit 2; }
 done
 [ ! -e /run/peel-gpu ] || { echo "GPU busy"; exit 2; }
 rt=$(sh "$helper" pick) || { echo "$rt"; exit 2; }
-media=/usr/share/banana/media/bilinana/lib
-[ -f "$media/mpv/libmpv.so.2" ] || media=/data/store/apps/bilinana/lib
-[ -f "$media/mpv/libmpv.so.2" ] || { echo "Missing BananaOS libmpv"; exit 2; }
+media="$PWD/runtime/media"
+for lib in libavcodec.so.61 libavformat.so.61 libavutil.so.59 libswscale.so.8 libswresample.so.5; do
+    [ -r "$media/$lib" ] || { echo "Missing $media/$lib"; exit 2; }
+done
+[ -r "$rt/lib/libmali.so.1" ] && [ -r "$rt/lib/libvulkan.so.1" ] || { echo "Incomplete Vulkan runtime"; exit 2; }
+echo "OpenPAL4 runtime $rt $media"
 gov=/sys/class/devfreq/fde60000.gpu/governor
 before=$(cat "$gov")
 child=
@@ -68,7 +71,7 @@ fi
 export ALSOFT_DRIVERS=alsa
 export XDG_DATA_HOME="$PWD/user" XDG_STATE_HOME="$PWD/state"
 export VK_ICD_FILENAMES="$rt/lib/mali.json" VK_DRIVER_FILES="$rt/lib/mali.json"
-LD_LIBRARY_PATH="$rt/lib:$media/mpv:$media/ass:$media/stubs" ./pal4-linux-vulkan \
+LD_LIBRARY_PATH="$rt/lib:$media" ./pal4-linux-vulkan \
     --data "$PWD/gamedata" --rmlui-data "$PWD/ui" --logs "$PWD/logs" \
     --width 640 --height 480 --scene-samples 0 --no-shadows --audio-backend alsa "$@" &
 child=$!

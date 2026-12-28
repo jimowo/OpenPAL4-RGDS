@@ -41,7 +41,7 @@ function(pal4_add_sdl_vulkan_player target)
     if(ANDROID OR PAL4_IOS)
         target_sources(${target} PRIVATE "${src}/mobile_vulkan_title_settings.cpp" "${src}/touch_controls.cpp" "${src}/../../ui/rmlui/rmlui_touch_controls.cpp")
     endif()
-    if(ANDROID OR PAL4_IOS OR PAL4_DESKTOP_MACOS)
+    if(ANDROID OR PAL4_IOS OR PAL4_DESKTOP_MACOS OR PAL4_RGDS)
         set(ffmpeg_player "${src}/../../media/video/ffmpeg")
         target_sources(${target} PRIVATE "${ffmpeg_player}/bink_decoder.cpp"
             "${ffmpeg_player}/movie_player.cpp" "${ffmpeg_player}/movie_player_adapter.cpp")

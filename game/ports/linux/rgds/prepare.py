@@ -3,6 +3,7 @@ import hashlib
 import subprocess
 import sys
 import tarfile
+import zipfile
 from pathlib import Path
 
 repo = Path(__file__).resolve().parents[4]
@@ -28,8 +29,6 @@ with tarfile.open(host) as archive:
 for pkg in [
     "a/alsa-lib/libasound2-dev_1.2.8-1+b1",
     "a/alsa-lib/libasound2_1.2.8-1+b1",
-    "m/mpv/libmpv-dev_0.35.1-4",
-    "m/mpv/libmpv2_0.35.1-4",
 ]:
     deb = fetch(f"https://deb.debian.org/debian/pool/main/{pkg}_arm64.deb",
                 pkg.split("/")[-1] + "_arm64.deb")
@@ -41,6 +40,14 @@ for pkg in [
                 if existing.is_file() and existing.read_bytes() == archive.extractfile(member).read():
                     continue
                 archive.extract(member, dest, filter="data")
+# The matching FFmpeg headers and dynamic link files ship with the sources.
+ff = fetch("https://github.com/jimowo/OpenPAL4-RGDS/releases/download/rgds-r37-walk/"
+           "RGDS-runtime-sources-7.2.7.zip", "RGDS-runtime-sources-7.2.7.zip",
+           "399ebbb5c4d8b8f99dbd8ae8d8fca3c122150c236bc100d1ed8ff0b19924b0ec")
+with zipfile.ZipFile(ff) as archive:
+    for member in archive.namelist():
+        if member.startswith(("include/", "lib/")):
+            archive.extract(member, dest / "ffmpeg")
 sys.path[:0] = [str(repo/"launcher/ports/linux"), str(repo/"tools/portable")]
 import hd_ui
 pin = hd_ui.pin()
