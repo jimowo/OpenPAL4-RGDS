@@ -1,10 +1,39 @@
 ![仙剑奇侠传四 RG DS 双屏实机画面，主屏青鸾峰探索，副屏地图与七键助手](https://github.com/jimowo/OpenPAL4-RGDS/releases/download/rgds-r37-walk/RGDS-dual.png)
 
-# OpenPAL4 · 仙剑奇侠传四程序重建
+# RGDS双屏七键助手版
 
-**RG DS · BananaOS · R37 走跑分离版**　[最新安装包](https://github.com/jimowo/OpenPAL4-RGDS/releases/latest) · [编译、安装与操作](game/ports/linux/rgds/README.md) · [副屏开发](docs/RGDS-SECOND-SCREEN.md) · [性能优化复盘](docs/RGDS-OPTIMIZATION.md)
+## 系统依赖
 
-安装包已集成 Vulkan 驱动、切换脚本与视频解码库，无需安装 Peel3DS 或 Bilinana。适用于 BananaOS 内核 `7.2.7-banana`，仍需正版游戏数据和高清 UI 包。
+- RG DS 标准版，BananaOS（ARM64），实测系统版本 0.8.1。
+- 内核版本须为 `7.2.7-banana`，可用 `uname -r` 查看。安装包已包含对应驱动和视频解码库，无需安装 Peel3DS 或 Bilinana。
+- 需自备正版《仙剑奇侠传四》PC 版游戏数据，并下载高清界面包 1.0.0。
+
+## 安装方法
+
+1. 下载 [OpenPAL4-RGDS-R37-Standalone.zip](https://github.com/jimowo/OpenPAL4-RGDS/releases/download/rgds-r37-walk/OpenPAL4-RGDS-R37-Standalone.zip)。
+2. 将安装包解压到存储卡的 `roms/ports/`，让 `仙剑奇侠传4.sh` 与 `openpal4/` 并列。避免多套一层压缩包目录。
+3. 下载 [OpenPAL4 高清界面包 1.0.0](https://github.com/betesla/OpenPAL4/releases/download/hd-ui-v1.0.0/OpenPAL4-HD-UI-1.0.0.zip)，把压缩包内容解压到 `roms/ports/openpal4/ui/`。确认该目录直接包含 `manifest.json`、`layouts` 和 `fonts`。
+4. 从正版 PC 安装目录完整复制 `gamedata` 文件夹到 `roms/ports/openpal4/`，确认能看到 `openpal4/gamedata/database.cpk`。保留原有大小写与子目录。
+5. 在掌机 Ports 菜单选择「仙剑奇侠传4」。首次启动需要加载资源，请等待标题界面出现。
+
+## 按键操作
+
+| 操作 | 按键 |
+| --- | --- |
+| 八向走路 | 方向键，可斜走 |
+| 跑步 | 左摇杆 |
+| 转动视角 | 右摇杆 |
+| 拉近、拉远上屏镜头 | 按住 L2，再点 ↑、↓ |
+| 下屏区域全图、近景图 | 按住 L2，再点 ←、→ |
+| 菜单选择、确认、返回 | 方向键、A、B |
+| 打开系统页 | 自由探索时按 Start |
+| 镜像上屏并开启虚拟鼠标 | 按下右摇杆（R3），再按一次返回助手 |
+
+组合键每点一次生效一次。先松开 L2 也不会误走，松开方向键后再按即可走路。
+
+### 下屏助手
+
+下屏默认显示助手。对话、剧情、战斗和菜单期间，助手暂停响应，回到探索后恢复。探索时轻触下屏地图切换区域图和近景图。右侧七键依次为队列、物品、装备、技能、锻冶、任务、系统。松开触发，滑出取消。灰色表示游戏尚未开放该项。
 
 ### 虚拟鼠标模式（R3）
 
@@ -18,93 +47,3 @@
 | 拖动 | 按住 A 并移动右摇杆，松开 A 放下。也可用单指在下屏按住拖动 |
 | 滚轮向上 / 向下 | L1 / R1 |
 | 退出并返回下屏助手 | 再按一次 R3，松开按键并让右摇杆回中 |
-
-[![Android VK](https://github.com/betesla/OpenPAL4/actions/workflows/vk-android.yml/badge.svg?branch=main)](https://github.com/betesla/OpenPAL4/actions/workflows/vk-android.yml?query=branch%3Amain)
-[![Windows VK](https://github.com/betesla/OpenPAL4/actions/workflows/vk-windows.yml/badge.svg?branch=main)](https://github.com/betesla/OpenPAL4/actions/workflows/vk-windows.yml?query=branch%3Amain)
-[![Linux VK](https://github.com/betesla/OpenPAL4/actions/workflows/vk-linux.yml/badge.svg?branch=main)](https://github.com/betesla/OpenPAL4/actions/workflows/vk-linux.yml?query=branch%3Amain)
-[![Switch VK](https://github.com/betesla/OpenPAL4/actions/workflows/vk-switch.yml/badge.svg?branch=main)](https://github.com/betesla/OpenPAL4/actions/workflows/vk-switch.yml?query=branch%3Amain)
-[![iOS VK](https://github.com/betesla/OpenPAL4/actions/workflows/vk-ios.yml/badge.svg?branch=main)](https://github.com/betesla/OpenPAL4/actions/workflows/vk-ios.yml?query=branch%3Amain)
-[![macOS VK](https://github.com/betesla/OpenPAL4/actions/workflows/vk-macos.yml/badge.svg?branch=main)](https://github.com/betesla/OpenPAL4/actions/workflows/vk-macos.yml?query=branch%3Amain)
-
-**简体中文** · [English](docs/README.en.md)
-
-OpenPAL4 使用 C++20 重建《仙剑奇侠传四》的程序行为。项目涵盖场景加载、角色移动、剧情脚本、战斗、存读档和游戏界面。跨平台开发以 **Vulkan 为图形后端**，Windows、Switch、Android、桌面 Linux、iOS 和 macOS 共用游戏逻辑、SDL 游戏循环和 RmlUi 界面。
-
-[项目架构](docs/ARCHITECTURE.md) · [Vulkan 架构图](docs/architecture/vulkan-system.svg) · [开发构建参考](docs/BUILDING.md) · [发布记录](docs/release/STATUS.md)
-
-[跨平台启动器](launcher/README.md) · 支持 QQ 群：722274897
-
-## 平台路线
-
-| 平台 | 开发状态 |
-| --- | --- |
-| Windows | 已有 Vulkan 构建入口。另有原生 RenderWare（RW）版，用于与原版对照并定位逻辑或渲染差异。 |
-| Switch | [VK 安装与在线更新](game/ports/switch/README.md) |
-| Android | 已有 Vulkan 构建入口。 |
-| [iOS](game/ports/ios/README.md) | 15+、arm64 真机，自动构建未签名 IPA，安装前需签名。 |
-| [macOS](game/ports/macos/README.md) | 12+，Apple Silicon 和 Intel 分别自动打包。[Apple 构建说明](docs/BUILDING.md#apple-build-artifacts) |
-| Linux | [桌面 Linux](game/ports/linux/README.md) 已有 Vulkan 构建入口，[R36S（ArkOS）实验版](game/ports/linux/r36s/README.md)。 |
-
-项目仍在开发中。剧情与交互按场景回归，完整流程和各平台的可玩性仍在验证。上表描述完整开发工程。本仓库公开共享游戏代码、[VK 渲染器](game/render/vulkan)、[安卓](game/ports/android)、[Windows VK](game/ports/windows_vulkan)、[Switch](game/ports/switch)、[Apple 双端](game/ports/apple) 和回归测试源码。构建和运行仍需相应 SDK、外部依赖和用户自行提供的原版游戏资源。
-
-## 源码导航
-
-| 路径 | 内容 |
-| --- | --- |
-| [`game/core`](game/core/) | 剧情脚本、战斗、场景、人物、物品、存档与游戏流程 |
-| [`game/media`](game/media/) | 音频和视频服务 |
-| [`game/render/librw`](game/render/librw/) | RenderWare 场景和模型的渲染接线 |
-| [`game/ui/game`](game/ui/game/) | 界面逻辑与状态 |
-| [`game/tests`](game/tests/) | 模块合同测试、回归路线和测试夹具 |
-
-[源码清单](SOURCE_MANIFEST.json)记录导出范围、开发提交 `c8dc786f9` 和逐文件 SHA-256。
-
-## 在 Windows 上运行测试
-
-独立存档测试需要 CMake 3.22 或更新版本，以及 Visual Studio 2022 的 C++ 桌面工具链。它可在没有原版资源或专有 SDK 的环境中运行。
-
-```powershell
-$Pal4Build = Join-Path $env:TEMP 'openpal4-save-archive'
-cmake -S game/tests/save_archive -B $Pal4Build -G 'Visual Studio 17 2022' -A x64 -DBUILD_TESTING=ON
-cmake --build $Pal4Build --config Debug --parallel 4
-ctest --test-dir $Pal4Build -C Debug --output-on-failure
-```
-
-安装 Python 3 后，也可运行路线助手和发行产物审计工具的单元测试。
-
-```powershell
-python -B -m unittest discover -s game/tests/routes -p 'test_*.py'
-python -B tools/portable/test_audit_release.py
-```
-
-## 原版对照与贡献
-
-游戏行为以原始程序的反汇编和实测为准。影响行为的改动应附原版证据，用相同资源、初始状态和输入核对结果，并记录样本哈希、复现步骤和实际差异。图形及界面改动还应保留同机位截图和差异图。原版样本的文件名、版本和 SHA-256 见 [PAL4Source 来源清单](https://github.com/betesla/PAL4Source/blob/main/manifest.json)。
-
-## 许可与游戏资源
-
-项目自有代码采用 **GPL-3.0-or-later**，第三方组件适用各自的许可。运行游戏需要自行提供原版游戏数据。公开源码预览的范围为可审阅源码与测试，原版资源、专有 SDK、可执行程序和开发仓库完整历史均在范围之外。[许可证全文](LICENSE) · [许可范围](docs/LICENSING.md) · [第三方许可](docs/THIRD_PARTY_NOTICES.md)
-
-## 鸣谢
-
-### 特别鸣谢
-
-- **杨东**（QQ：452129377）：跑通游戏全流程，并提交了大量 Bug 修复。
-- **我的意中人是个盖世英雄**（QQ：872908222）：完成全流程测试，并反馈了大量 Bug。
-
-### 测试玩家与社区
-
-感谢通过游戏内「问题反馈」提交截图、标注和复现步骤的测试玩家，也感谢在社区里协助复测的朋友。
-
-| 反馈昵称 | 反馈条数 |
-| --- | ---: |
-| 北风 | 32 |
-| 止血草 | 29 |
-| 慕容 | 25 |
-| OpenPAL4-QA | 2 |
-| aither | 2 |
-| rick | 1 |
-| qingshang8 | 1 |
-| 匿名反馈 | 21 |
-
-截至 2026 年 12 月 22 日，15 个设备标识共提交 **113 条**游戏内反馈（Android 14 个设备、112 条；Windows 1 个设备、1 条），不含自动崩溃报告。同一设备只要有有效昵称，其全部反馈都归入该昵称；同名合并，无有效昵称的计入匿名反馈。设备数不等于实际人数。
